@@ -2,9 +2,9 @@
 
 [![Version](https://img.shields.io/badge/version-3.0.2-blue.svg)](https://github.com/pulkitmundra/nvr-command-center/releases)
 [![Snap Store](https://img.shields.io/badge/Snap_Store-nvr--command--center-82BEA0?logo=snapcraft&logoColor=white)](https://snapcraft.io/nvr-command-center)
-[![Case Study](https://img.shields.io/badge/Case_Study-Interactive_Demo-10B981?logo=vercel&logoColor=white)](https://pulkit-mundra-portfolio.vercel.app/projects/nvr-command-center)
-[![Architecture Deep Dive](https://img.shields.io/badge/Deep_Dive-64KB_Linux_Pipe_Trap-0EA5E9?logo=linux&logoColor=white)](https://pulkit-mundra-portfolio.vercel.app/engineering/python-to-rust-12-camera-nvr-linux-pipe-trap)
-[![Portfolio](https://img.shields.io/badge/Portfolio-pulkit--mundra-2563EB?logo=vercel&logoColor=white)](https://pulkit-mundra-portfolio.vercel.app)
+[![Case Study](https://img.shields.io/badge/Case_Study-Interactive_Demo-10B981?logo=vercel&logoColor=white)](https://pulkitmundra.com/projects/nvr-command-center)
+[![Architecture Deep Dive](https://img.shields.io/badge/Deep_Dive-64KB_Linux_Pipe_Trap-0EA5E9?logo=linux&logoColor=white)](https://pulkitmundra.com/engineering/python-to-rust-12-camera-nvr-linux-pipe-trap)
+[![Portfolio](https://img.shields.io/badge/Portfolio-pulkitmundra.com-2563EB?logo=vercel&logoColor=white)](https://pulkitmundra.com)
 [![Rust](https://img.shields.io/badge/Rust-Native_GPU-orange?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Ubuntu-E95420?logo=ubuntu&logoColor=white)](https://github.com/pulkitmundra/nvr-command-center)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -15,7 +15,7 @@ An ultra-low-latency, GPU-accelerated multi-camera NVR/DVR live security wall an
 
 Designed to stream **12+ concurrent live cameras (`1 - 32` channels)** 24/7 with **`< 0.9s` parallel startup**, **`< 80ms` glass-to-glass latency**, **zero stream drift**, and **`~65 - 110 MB` live RAM** - plus instant `1080p` recorded history scrubbing, `-4x .. 16x` trick-play, single-frame step, and `.MP4` clip export on both local LAN and any remote internet connection.
 
-> **Interactive Simulator & Systems Writeup:** Try the live browser-based 12-camera pipe-drain simulator in the [**Case Study**](https://pulkit-mundra-portfolio.vercel.app/projects/nvr-command-center) or read the engineering postmortem: [**650 MB to 70 MB RAM: Porting a 12-Camera Python CCTV Wall & Solving the 64 KB Linux Pipe Trap ->**](https://pulkit-mundra-portfolio.vercel.app/engineering/python-to-rust-12-camera-nvr-linux-pipe-trap)
+> **Interactive Simulator & Systems Writeup:** Try the live browser-based 12-camera pipe-drain simulator in the [**Case Study**](https://pulkitmundra.com/projects/nvr-command-center) or read the engineering postmortem: [**650 MB to 70 MB RAM: Porting a 12-Camera Python CCTV Wall & Solving the 64 KB Linux Pipe Trap ->**](https://pulkitmundra.com/engineering/python-to-rust-12-camera-nvr-linux-pipe-trap)
 
 ---
 
@@ -165,13 +165,13 @@ Set `HWACCEL_MODE="auto"` (default) in the in-app **Settings** modal or `.env`. 
 
 ## More Open-Source Linux Apps by Pulkit Mundra
 
-Explore the full portfolio, interactive systems simulators, and engineering deep-dives at **[pulkit-mundra-portfolio.vercel.app](https://pulkit-mundra-portfolio.vercel.app)**:
+Explore the full portfolio, interactive systems simulators, and engineering deep-dives at **[pulkitmundra.com](https://pulkitmundra.com)**:
 
 | Project | Description | Links |
 | :--- | :--- | :--- |
-| **[NVR Command Center](https://pulkit-mundra-portfolio.vercel.app/projects/nvr-command-center)** | Native Rust + OpenGL 12-32 camera RTSP & Cloud P2P surveillance wall (`< 80ms` latency, `~70 MB` RAM, `ioctl(FIONREAD)` burst drain) | [Case Study & Simulator](https://pulkit-mundra-portfolio.vercel.app/projects/nvr-command-center) \| [64 KB Pipe Trap Write-Up](https://pulkit-mundra-portfolio.vercel.app/engineering/python-to-rust-12-camera-nvr-linux-pipe-trap) \| [Snap Store](https://snapcraft.io/nvr-command-center) |
-| **[Crunchyroll Ubuntu Desktop](https://github.com/pulkitmundra/crunchyroll-ubuntu-desktop)** | Unofficial Linux Desktop & HTPC client for Crunchyroll with Widevine DRM, Custom Lists, Auto-Skip HUD, In-Player Quality Selector, Sleep Timer & Auto-PiP Mini-Player | [GitHub](https://github.com/pulkitmundra/crunchyroll-ubuntu-desktop) \| [Snap Store](https://snapcraft.io/crunchyroll-ubuntu-desktop) \| [Case Study](https://pulkit-mundra-portfolio.vercel.app/projects/crunchyroll-ubuntu-desktop) \| [Wayland Deep Dive](https://pulkit-mundra-portfolio.vercel.app/engineering/wayland-fullscreen-black-curtain-translucent-linux-player) |
-| **[Galaxy Buds Ubuntu Switcher](https://github.com/pulkitmundra/galaxy-buds-ubuntu)** | Universal Samsung Galaxy Buds (`Buds3 Pro`, `Buds2 Pro`, `Buds FE`, `Buds2`, `Buds Pro`, `Buds Live`, `Buds+`) GNOME 45-48 Quick Settings Switcher, Live Battery %, A2DP/HFP Toggle & Android Call Auto-Handoff | [GitHub](https://github.com/pulkitmundra/galaxy-buds-ubuntu) \| [GNOME Extensions](https://extensions.gnome.org/extension/11611/samsung-galaxy-buds-quick-settings-switcher/) \| [Case Study](https://pulkit-mundra-portfolio.vercel.app/projects/galaxy-buds-ubuntu-switcher) |
+| **[NVR Command Center](https://pulkitmundra.com/projects/nvr-command-center)** | Native Rust + OpenGL 12-32 camera RTSP & Cloud P2P surveillance wall (`< 80ms` latency, `~70 MB` RAM, `ioctl(FIONREAD)` burst drain) | [Case Study & Simulator](https://pulkitmundra.com/projects/nvr-command-center) \| [64 KB Pipe Trap Write-Up](https://pulkitmundra.com/engineering/python-to-rust-12-camera-nvr-linux-pipe-trap) \| [Snap Store](https://snapcraft.io/nvr-command-center) |
+| **[Crunchyroll Ubuntu Desktop](https://github.com/pulkitmundra/crunchyroll-ubuntu-desktop)** | Unofficial Linux Desktop & HTPC client for Crunchyroll with Widevine DRM, Custom Lists, Auto-Skip HUD, In-Player Quality Selector, Sleep Timer & Auto-PiP Mini-Player | [GitHub](https://github.com/pulkitmundra/crunchyroll-ubuntu-desktop) \| [Snap Store](https://snapcraft.io/crunchyroll-ubuntu-desktop) \| [Case Study](https://pulkitmundra.com/projects/crunchyroll-ubuntu-desktop) \| [Wayland Deep Dive](https://pulkitmundra.com/engineering/wayland-fullscreen-black-curtain-translucent-linux-player) |
+| **[Galaxy Buds Ubuntu Switcher](https://github.com/pulkitmundra/galaxy-buds-ubuntu)** | Universal Samsung Galaxy Buds (`Buds3 Pro`, `Buds2 Pro`, `Buds FE`, `Buds2`, `Buds Pro`, `Buds Live`, `Buds+`) GNOME 45-48 Quick Settings Switcher, Live Battery %, A2DP/HFP Toggle & Android Call Auto-Handoff | [GitHub](https://github.com/pulkitmundra/galaxy-buds-ubuntu) \| [GNOME Extensions](https://extensions.gnome.org/extension/11611/samsung-galaxy-buds-quick-settings-switcher/) \| [Case Study](https://pulkitmundra.com/projects/galaxy-buds-ubuntu-switcher) |
 
 ---
 
@@ -179,7 +179,7 @@ Explore the full portfolio, interactive systems simulators, and engineering deep
 
 If **NVR Command Center** helps power your home lab, office security wall, or NVR setup, consider supporting ongoing development:
 
-- **Developer Portfolio & Interactive Architecture Lab:** [https://pulkit-mundra-portfolio.vercel.app](https://pulkit-mundra-portfolio.vercel.app) ([NVR Case Study](https://pulkit-mundra-portfolio.vercel.app/projects/nvr-command-center) | [Engineering Deep Dives](https://pulkit-mundra-portfolio.vercel.app/engineering))
+- **Developer Portfolio & Interactive Architecture Lab:** [https://pulkitmundra.com](https://pulkitmundra.com) ([NVR Case Study](https://pulkitmundra.com/projects/nvr-command-center) | [Engineering Deep Dives](https://pulkitmundra.com/engineering))
 - **Buy Me a Coffee:** [https://buymeacoffee.com/pulkitmundra](https://buymeacoffee.com/pulkitmundra)
 - **GitHub Sponsors:** [https://github.com/sponsors/pulkitmundra](https://github.com/sponsors/pulkitmundra)
 

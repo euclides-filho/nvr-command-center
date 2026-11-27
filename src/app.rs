@@ -44,7 +44,7 @@ use zeroize::Zeroize;
 const BUY_ME_A_COFFEE_URL: &str = "https://buymeacoffee.com/pulkitmundra";
 const GITHUB_SPONSORS_URL: &str = "https://github.com/sponsors/pulkitmundra";
 const GITHUB_REPO_URL: &str = "https://github.com/pulkitmundra/nvr-command-center";
-const PORTFOLIO_URL: &str = "https://pulkit-mundra-portfolio.vercel.app/projects/nvr-command-center";
+const PORTFOLIO_URL: &str = "https://pulkitmundra.com/projects/nvr-command-center";
 
 const CHORD_WINDOW: Duration = Duration::from_millis(450);
 const OS_FULLSCREEN_BAR_HIDE: Duration = Duration::from_millis(2800);
