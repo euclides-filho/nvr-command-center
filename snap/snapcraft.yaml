@@ -106,8 +106,6 @@ parts:
   nvr-command-center:
     plugin: rust
     source: .
-    rust-Build-Flags:
-      - --locked
     build-packages:
       - pkg-config
     stage-packages:

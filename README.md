@@ -1,7 +1,7 @@
 # NVR Command Center v3.0 (Native Rust + GPU + AI Playback + Cloud P2P)
 
-[![Version](https://img.shields.io/badge/version-3.0.2-blue.svg)](https://github.com/pulkitmundra/nvr-command-center/releases)
-[![Snap Store](https://img.shields.io/badge/Snap_Store-nvr--command--center-82BEA0?logo=snapcraft&logoColor=white)](https://snapcraft.io/nvr-command-center)
+[![Version](https://img.shields.io/github/v/release/pulkitmundra/nvr-command-center?label=version&color=blue)](https://github.com/pulkitmundra/nvr-command-center/releases)
+[![Snap Store](https://img.shields.io/snapcraft/v/nvr-command-center/latest/stable?style=flat&logo=snapcraft&logoColor=white&label=Snap%20Store&color=82BEA0)](https://snapcraft.io/nvr-command-center)
 [![Case Study](https://img.shields.io/badge/Case_Study-Interactive_Demo-10B981?logo=vercel&logoColor=white)](https://pulkitmundra.com/projects/nvr-command-center)
 [![Architecture Deep Dive](https://img.shields.io/badge/Deep_Dive-64KB_Linux_Pipe_Trap-0EA5E9?logo=linux&logoColor=white)](https://pulkitmundra.com/engineering/python-to-rust-12-camera-nvr-linux-pipe-trap)
 [![Portfolio](https://img.shields.io/badge/Portfolio-pulkitmundra.com-2563EB?logo=vercel&logoColor=white)](https://pulkitmundra.com)
@@ -171,7 +171,7 @@ Explore the full portfolio, interactive systems simulators, and engineering deep
 | :--- | :--- | :--- |
 | **[NVR Command Center](https://pulkitmundra.com/projects/nvr-command-center)** | Native Rust + OpenGL 12-32 camera RTSP & Cloud P2P surveillance wall (`< 80ms` latency, `~70 MB` RAM, `ioctl(FIONREAD)` burst drain) | [Case Study & Simulator](https://pulkitmundra.com/projects/nvr-command-center) \| [64 KB Pipe Trap Write-Up](https://pulkitmundra.com/engineering/python-to-rust-12-camera-nvr-linux-pipe-trap) \| [Snap Store](https://snapcraft.io/nvr-command-center) |
 | **[Crunchyroll Ubuntu Desktop](https://github.com/pulkitmundra/crunchyroll-ubuntu-desktop)** | Unofficial Linux Desktop & HTPC client for Crunchyroll with Widevine DRM, Custom Lists, Auto-Skip HUD, In-Player Quality Selector, Sleep Timer & Auto-PiP Mini-Player | [GitHub](https://github.com/pulkitmundra/crunchyroll-ubuntu-desktop) \| [Snap Store](https://snapcraft.io/crunchyroll-ubuntu-desktop) \| [Case Study](https://pulkitmundra.com/projects/crunchyroll-ubuntu-desktop) \| [Wayland Deep Dive](https://pulkitmundra.com/engineering/wayland-fullscreen-black-curtain-translucent-linux-player) |
-| **[Galaxy Buds Ubuntu Switcher](https://github.com/pulkitmundra/galaxy-buds-ubuntu)** | Universal Samsung Galaxy Buds (`Buds3 Pro`, `Buds2 Pro`, `Buds FE`, `Buds2`, `Buds Pro`, `Buds Live`, `Buds+`) GNOME 45-48 Quick Settings Switcher, Live Battery %, A2DP/HFP Toggle & Android Call Auto-Handoff | [GitHub](https://github.com/pulkitmundra/galaxy-buds-ubuntu) \| [GNOME Extensions](https://extensions.gnome.org/extension/11611/samsung-galaxy-buds-quick-settings-switcher/) \| [Case Study](https://pulkitmundra.com/projects/galaxy-buds-ubuntu-switcher) |
+| **[Galaxy Buds Ubuntu Switcher](https://github.com/pulkitmundra/galaxy-buds-ubuntu)** | Universal Samsung Galaxy Buds (`Buds3 Pro`, `Buds2 Pro`, `Buds FE`, `Buds2`, `Buds Pro`, `Buds Live`, `Buds+`) GNOME 45-50 Quick Settings Switcher, Live Battery %, A2DP/HFP Toggle & Android Call Auto-Handoff | [GitHub](https://github.com/pulkitmundra/galaxy-buds-ubuntu) \| [GNOME Extensions](https://extensions.gnome.org/extension/11611/samsung-galaxy-buds-quick-settings-switcher/) \| [Case Study](https://pulkitmundra.com/projects/galaxy-buds-ubuntu-switcher) |
 
 ---
 

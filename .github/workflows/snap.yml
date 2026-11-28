@@ -4,13 +4,13 @@ on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
     paths-ignore:
       - "README.md"
       - "CHANGELOG.md"
       - "LICENSE"
       - ".github/FUNDING.yml"
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       channel:
@@ -21,6 +21,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: snap-publish
+  cancel-in-progress: false
 
 jobs:
   snap:
@@ -275,7 +279,7 @@ jobs:
         if: env.HAS_SNAP_CREDS == 'true'
         env:
           SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
-          RELEASE_CHANNEL: ${{ github.event_name == 'push' && 'edge' || inputs.channel || 'stable' }}
+          RELEASE_CHANNEL: ${{ (github.event_name == 'push' && github.ref_type == 'tag') && 'stable' || (github.event_name == 'push' && 'edge') || inputs.channel || 'stable' }}
         run: |
           /tmp/snap-venv/bin/python3 - << 'PY'
           import os, sys, time, requests
@@ -284,7 +288,7 @@ jobs:
 
           snap_name = "nvr-command-center"
           snap_path = "/tmp/nvr-command-center.snap"
-          channel = os.environ.get("RELEASE_CHANNEL", "stable")
+          channel = os.environ.get("RELEASE_CHANNEL", "stable").strip() or "stable"
           channels = [channel] if channel != "stable" else ["stable", "candidate", "beta", "edge"]
 
           raw = os.environ["SNAPCRAFT_STORE_CREDENTIALS"].strip()
@@ -305,6 +309,11 @@ jobs:
           bound = root_m.prepare_for_request(discharge_m).serialize()
           auth = f"Macaroon root={u1['r']}, discharge={bound}"
 
+          def check_response(resp, action):
+              if not resp.ok:
+                  print(f"{action} failed ({resp.status_code}): {resp.text}", file=sys.stderr)
+                  resp.raise_for_status()
+
           file_size = os.path.getsize(snap_path)
           print(f"Uploading {snap_path} ({file_size / (1024*1024):.1f} MB)...")
           with open(snap_path, "rb") as f:
@@ -314,7 +323,7 @@ jobs:
                   headers={"Accept": "application/json"},
                   timeout=600,
               )
-          up.raise_for_status()
+          check_response(up, "Snap Store upload")
           upload_id = up.json()["upload_id"]
 
           push = requests.post(
@@ -323,10 +332,11 @@ jobs:
               headers={"Authorization": auth, "Accept": "application/json", "Content-Type": "application/json"},
               timeout=60,
           )
-          push.raise_for_status()
+          check_response(push, "Snap Store push")
           status_url = push.json()["status_details_url"]
 
           rev = None
+          ready = False
           for _ in range(60):
               time.sleep(5)
               st = requests.get(status_url, headers={"Authorization": auth, "Accept": "application/json"}, timeout=30)
@@ -335,17 +345,23 @@ jobs:
                   rev = data.get("revision")
                   if data.get("processed"):
                       if not data.get("can_release"):
-                          print("Review errors:", data.get("errors"))
+                          print("Review errors:", data.get("errors"), file=sys.stderr)
                           sys.exit(1)
+                      ready = True
                       break
+              else:
+                  print(f"Snap Store review status returned {st.status_code}: {st.text}", file=sys.stderr)
 
-          if rev:
+          if ready and rev:
               rel = requests.post(
                   "https://dashboard.snapcraft.io/dev/api/snap-release/",
                   json={"name": snap_name, "revision": str(rev), "channels": channels},
                   headers={"Authorization": auth, "Accept": "application/json", "Content-Type": "application/json"},
                   timeout=30,
               )
-              rel.raise_for_status()
+              check_response(rel, "Snap Store release")
               print("Released revision", rev, "to", channels)
+          else:
+              print(f"Timed out waiting for Snap Store review completion (revision={rev!r}, ready={ready}).", file=sys.stderr)
+              sys.exit(1)
           PY
