@@ -14,7 +14,7 @@ use zeroize::Zeroize;
 const MAX_ENV_FILE_BYTES: u64 = 64 * 1024;
 const MAX_CONFIG_JSON_BYTES: u64 = 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GridLayoutConfig {
     pub rows: usize,
     pub cols: usize,
@@ -23,6 +23,577 @@ pub struct GridLayoutConfig {
 impl Default for GridLayoutConfig {
     fn default() -> Self {
         Self { rows: 3, cols: 4 }
+    }
+}
+
+/// Rectangular cell placement within a logical grid (`0..grid_cols`, `0..grid_rows`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutSlot {
+    pub col: usize,
+    pub row: usize,
+    pub col_span: usize,
+    pub row_span: usize,
+}
+
+impl LayoutSlot {
+    pub const fn new(col: usize, row: usize, col_span: usize, row_span: usize) -> Self {
+        Self {
+            col,
+            row,
+            col_span,
+            row_span,
+        }
+    }
+
+    pub fn is_hero(&self) -> bool {
+        self.col_span > 1 || self.row_span > 1
+    }
+}
+
+/// Complete grid layout specification with cell placements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutSpec {
+    pub id: String,
+    pub label: String,
+    pub short_label: String,
+    pub grid_cols: usize,
+    pub grid_rows: usize,
+    pub slots: Vec<LayoutSlot>,
+}
+
+pub const CUSTOM_LAYOUT_PREFIX: &str = "custom:";
+pub const CUSTOM_GRID_MIN_DIM: usize = 1;
+pub const CUSTOM_GRID_MAX_DIM: usize = 6;
+
+/// User-defined custom grid layout template stored in `AppConfig`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomLayout {
+    pub name: String,
+    pub grid_cols: usize,
+    pub grid_rows: usize,
+    pub slots: Vec<LayoutSlot>,
+}
+
+/// Validation errors for custom grid layouts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutValidationError {
+    EmptyName,
+    InvalidDimensions {
+        cols: usize,
+        rows: usize,
+    },
+    NoSlots,
+    InvalidSpan {
+        slot_idx: usize,
+    },
+    OutOfBounds {
+        slot_idx: usize,
+    },
+    Overlap {
+        col: usize,
+        row: usize,
+        first_slot: usize,
+        second_slot: usize,
+    },
+    Gap {
+        missing_cells: usize,
+    },
+}
+
+impl fmt::Display for LayoutValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyName => write!(f, "Layout name cannot be empty"),
+            Self::InvalidDimensions { cols, rows } => write!(
+                f,
+                "Grid size {}x{} must be between {} and {}",
+                cols, rows, CUSTOM_GRID_MIN_DIM, CUSTOM_GRID_MAX_DIM
+            ),
+            Self::NoSlots => write!(f, "Layout must contain at least one slot"),
+            Self::InvalidSpan { slot_idx } => {
+                write!(f, "Slot #{} has zero width or height", slot_idx + 1)
+            }
+            Self::OutOfBounds { slot_idx } => {
+                write!(f, "Slot #{} extends outside the grid", slot_idx + 1)
+            }
+            Self::Overlap {
+                col,
+                row,
+                first_slot,
+                second_slot,
+            } => write!(
+                f,
+                "Slots #{} and #{} overlap at cell ({}, {})",
+                first_slot + 1,
+                second_slot + 1,
+                col + 1,
+                row + 1
+            ),
+            Self::Gap { missing_cells } => write!(
+                f,
+                "Grid has {} uncovered cell(s)",
+                missing_cells
+            ),
+        }
+    }
+}
+
+/// Named custom camera view combining a layout preset with an ordered channel list.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedView {
+    pub name: String,
+    pub layout_mode: String,
+    pub channels: Vec<usize>,
+}
+
+pub fn custom_layout_mode_id(name: &str) -> String {
+    format!("{}{}", CUSTOM_LAYOUT_PREFIX, name.trim())
+}
+
+pub fn custom_layout_name_from_mode(mode: &str) -> Option<&str> {
+    let trimmed = mode.trim();
+    if trimmed
+        .get(..CUSTOM_LAYOUT_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(CUSTOM_LAYOUT_PREFIX))
+    {
+        let rest = trimmed[CUSTOM_LAYOUT_PREFIX.len()..].trim();
+        if !rest.is_empty() {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+pub fn sort_layout_slots(slots: &mut [LayoutSlot]) {
+    slots.sort_by_key(|s| (s.row, s.col, s.row_span, s.col_span));
+}
+
+pub fn validate_custom_layout(
+    layout: &CustomLayout,
+    require_full_coverage: bool,
+) -> Result<(), LayoutValidationError> {
+    if layout.name.trim().is_empty() {
+        return Err(LayoutValidationError::EmptyName);
+    }
+    let cols = layout.grid_cols;
+    let rows = layout.grid_rows;
+    if !(CUSTOM_GRID_MIN_DIM..=CUSTOM_GRID_MAX_DIM).contains(&cols)
+        || !(CUSTOM_GRID_MIN_DIM..=CUSTOM_GRID_MAX_DIM).contains(&rows)
+    {
+        return Err(LayoutValidationError::InvalidDimensions { cols, rows });
+    }
+    if layout.slots.is_empty() {
+        return Err(LayoutValidationError::NoSlots);
+    }
+
+    let mut occupied = vec![None::<usize>; cols * rows];
+    for (idx, slot) in layout.slots.iter().enumerate() {
+        if slot.col_span == 0 || slot.row_span == 0 {
+            return Err(LayoutValidationError::InvalidSpan { slot_idx: idx });
+        }
+        if slot.col.saturating_add(slot.col_span) > cols
+            || slot.row.saturating_add(slot.row_span) > rows
+        {
+            return Err(LayoutValidationError::OutOfBounds { slot_idx: idx });
+        }
+        for r in slot.row..(slot.row + slot.row_span) {
+            for c in slot.col..(slot.col + slot.col_span) {
+                let cell = r * cols + c;
+                if let Some(first_idx) = occupied[cell] {
+                    return Err(LayoutValidationError::Overlap {
+                        col: c,
+                        row: r,
+                        first_slot: first_idx,
+                        second_slot: idx,
+                    });
+                }
+                occupied[cell] = Some(idx);
+            }
+        }
+    }
+
+    if require_full_coverage {
+        let missing_cells = occupied.iter().filter(|cell| cell.is_none()).count();
+        if missing_cells > 0 {
+            return Err(LayoutValidationError::Gap { missing_cells });
+        }
+    }
+
+    Ok(())
+}
+
+pub fn merge_slots_in_rect(
+    grid_cols: usize,
+    grid_rows: usize,
+    slots: &[LayoutSlot],
+    min_c: usize,
+    min_r: usize,
+    max_c: usize,
+    max_r: usize,
+) -> Result<Vec<LayoutSlot>, &'static str> {
+    if !(CUSTOM_GRID_MIN_DIM..=CUSTOM_GRID_MAX_DIM).contains(&grid_cols)
+        || !(CUSTOM_GRID_MIN_DIM..=CUSTOM_GRID_MAX_DIM).contains(&grid_rows)
+    {
+        return Err("Grid dimensions out of range");
+    }
+    if min_c > max_c || min_r > max_r || max_c >= grid_cols || max_r >= grid_rows {
+        return Err("Selection rectangle is out of bounds");
+    }
+    let area = (max_c - min_c + 1) * (max_r - min_r + 1);
+    if area < 2 {
+        return Err("Drag across at least 2 cells to merge");
+    }
+
+    let mut bx0 = min_c;
+    let mut by0 = min_r;
+    let mut bx1 = max_c;
+    let mut by1 = max_r;
+
+    loop {
+        let mut changed = false;
+        for s in slots {
+            if s.col_span == 0 || s.row_span == 0 {
+                continue;
+            }
+            let sx0 = s.col;
+            let sy0 = s.row;
+            let sx1 = s.col + s.col_span - 1;
+            let sy1 = s.row + s.row_span - 1;
+            if sx0 <= bx1 && sx1 >= bx0 && sy0 <= by1 && sy1 >= by0 {
+                let nx0 = bx0.min(sx0);
+                let ny0 = by0.min(sy0);
+                let nx1 = bx1.max(sx1);
+                let ny1 = by1.max(sy1);
+                if nx0 != bx0 || ny0 != by0 || nx1 != bx1 || ny1 != by1 {
+                    bx0 = nx0;
+                    by0 = ny0;
+                    bx1 = nx1;
+                    by1 = ny1;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    if bx1 >= grid_cols || by1 >= grid_rows {
+        return Err("Merged region exceeds grid bounds");
+    }
+
+    let mut next = Vec::with_capacity(slots.len());
+    for s in slots {
+        if s.col_span == 0 || s.row_span == 0 {
+            continue;
+        }
+        let sx0 = s.col;
+        let sy0 = s.row;
+        let sx1 = s.col + s.col_span - 1;
+        let sy1 = s.row + s.row_span - 1;
+        if !(sx0 <= bx1 && sx1 >= bx0 && sy0 <= by1 && sy1 >= by0) {
+            next.push(*s);
+        }
+    }
+    next.push(LayoutSlot::new(bx0, by0, bx1 - bx0 + 1, by1 - by0 + 1));
+    sort_layout_slots(&mut next);
+    Ok(next)
+}
+
+pub fn split_slot_to_unit_cells(
+    slots: &[LayoutSlot],
+    slot_idx: usize,
+) -> Result<Vec<LayoutSlot>, &'static str> {
+    if slot_idx >= slots.len() {
+        return Err("Slot index out of bounds");
+    }
+    let target = slots[slot_idx];
+    if !target.is_hero() {
+        return Err("Selected slot is already a 1x1 cell");
+    }
+    let mut next = Vec::with_capacity(slots.len() + target.col_span * target.row_span);
+    for (idx, &s) in slots.iter().enumerate() {
+        if idx != slot_idx {
+            next.push(s);
+        }
+    }
+    for r in target.row..(target.row + target.row_span) {
+        for c in target.col..(target.col + target.col_span) {
+            next.push(LayoutSlot::new(c, r, 1, 1));
+        }
+    }
+    sort_layout_slots(&mut next);
+    Ok(next)
+}
+
+pub fn resize_custom_grid(
+    slots: &[LayoutSlot],
+    new_cols: usize,
+    new_rows: usize,
+) -> Vec<LayoutSlot> {
+    let cols = new_cols.clamp(CUSTOM_GRID_MIN_DIM, CUSTOM_GRID_MAX_DIM);
+    let rows = new_rows.clamp(CUSTOM_GRID_MIN_DIM, CUSTOM_GRID_MAX_DIM);
+    let mut occupied = vec![false; cols * rows];
+    let mut next = Vec::new();
+
+    for &s in slots {
+        if s.col_span == 0
+            || s.row_span == 0
+            || s.col.saturating_add(s.col_span) > cols
+            || s.row.saturating_add(s.row_span) > rows
+        {
+            continue;
+        }
+        let mut collides = false;
+        for r in s.row..(s.row + s.row_span) {
+            for c in s.col..(s.col + s.col_span) {
+                if occupied[r * cols + c] {
+                    collides = true;
+                    break;
+                }
+            }
+            if collides {
+                break;
+            }
+        }
+        if !collides {
+            for r in s.row..(s.row + s.row_span) {
+                for c in s.col..(s.col + s.col_span) {
+                    occupied[r * cols + c] = true;
+                }
+            }
+            next.push(s);
+        }
+    }
+
+    for r in 0..rows {
+        for c in 0..cols {
+            if !occupied[r * cols + c] {
+                next.push(LayoutSlot::new(c, r, 1, 1));
+            }
+        }
+    }
+    sort_layout_slots(&mut next);
+    next
+}
+
+#[cfg(test)]
+const ALL_LAYOUT_PRESET_IDS: [&str; 14] = [
+    "auto", "2x2", "2x3", "3x3", "3x4", "4x3", "2x6", "4x4", "1+5", "1+2+4", "1+7", "2+6", "1+8",
+    "1+12",
+];
+
+#[cfg(test)]
+pub fn all_layout_preset_ids() -> &'static [&'static str] {
+    &ALL_LAYOUT_PRESET_IDS
+}
+
+pub fn canonical_layout_mode(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "2x2" => "2x2",
+        "2x3" => "2x3",
+        "3x3" => "3x3",
+        "3x4" => "3x4",
+        "4x3" => "4x3",
+        "2x6" => "2x6",
+        "4x4" => "4x4",
+        "1+5" => "1+5",
+        "1+2+4" => "1+2+4",
+        "1+7" => "1+7",
+        "2+6" => "2+6",
+        "1+8" => "1+8",
+        "1+12" => "1+12",
+        _ => "auto",
+    }
+}
+
+pub fn uniform_slots(cols: usize, rows: usize) -> Vec<LayoutSlot> {
+    let mut slots = Vec::with_capacity(cols * rows);
+    for r in 0..rows {
+        for c in 0..cols {
+            slots.push(LayoutSlot::new(c, r, 1, 1));
+        }
+    }
+    slots
+}
+
+/// Resolves a layout preset ID and camera count into its grid dimensions and slot placements.
+pub fn layout_spec_for_mode(mode: &str, num_cameras: usize) -> LayoutSpec {
+    let n = num_cameras.max(1);
+    match canonical_layout_mode(mode) {
+        "2x2" => LayoutSpec {
+            id: "2x2".to_string(),
+            label: "Grid 2x2 (4 cams)".to_string(),
+            short_label: "2x2".to_string(),
+            grid_cols: 2,
+            grid_rows: 2,
+            slots: uniform_slots(2, 2),
+        },
+        "2x3" => LayoutSpec {
+            id: "2x3".to_string(),
+            label: "Grid 2x3 (6 cams)".to_string(),
+            short_label: "2x3".to_string(),
+            grid_cols: 3,
+            grid_rows: 2,
+            slots: uniform_slots(3, 2),
+        },
+        "3x3" => LayoutSpec {
+            id: "3x3".to_string(),
+            label: "Grid 3x3 (9 cams)".to_string(),
+            short_label: "3x3".to_string(),
+            grid_cols: 3,
+            grid_rows: 3,
+            slots: uniform_slots(3, 3),
+        },
+        "3x4" => LayoutSpec {
+            id: "3x4".to_string(),
+            label: "Grid 3x4 (12 cams)".to_string(),
+            short_label: "3x4".to_string(),
+            grid_cols: 4,
+            grid_rows: 3,
+            slots: uniform_slots(4, 3),
+        },
+        "4x3" => LayoutSpec {
+            id: "4x3".to_string(),
+            label: "Grid 4x3 (12 cams)".to_string(),
+            short_label: "4x3".to_string(),
+            grid_cols: 3,
+            grid_rows: 4,
+            slots: uniform_slots(3, 4),
+        },
+        "2x6" => LayoutSpec {
+            id: "2x6".to_string(),
+            label: "Grid 2x6 (Wide, 12 cams)".to_string(),
+            short_label: "2x6".to_string(),
+            grid_cols: 6,
+            grid_rows: 2,
+            slots: uniform_slots(6, 2),
+        },
+        "4x4" => LayoutSpec {
+            id: "4x4".to_string(),
+            label: "Grid 4x4 (16 cams)".to_string(),
+            short_label: "4x4".to_string(),
+            grid_cols: 4,
+            grid_rows: 4,
+            slots: uniform_slots(4, 4),
+        },
+        "1+5" => LayoutSpec {
+            id: "1+5".to_string(),
+            label: "1+5 (1 Hero + 5, 6 cams)".to_string(),
+            short_label: "1+5".to_string(),
+            grid_cols: 3,
+            grid_rows: 3,
+            slots: vec![
+                LayoutSlot::new(0, 0, 2, 2),
+                LayoutSlot::new(2, 0, 1, 1),
+                LayoutSlot::new(2, 1, 1, 1),
+                LayoutSlot::new(0, 2, 1, 1),
+                LayoutSlot::new(1, 2, 1, 1),
+                LayoutSlot::new(2, 2, 1, 1),
+            ],
+        },
+        "1+2+4" => LayoutSpec {
+            id: "1+2+4".to_string(),
+            label: "1+2+4 (1 Hero + 2 Med + 4, 7 cams)".to_string(),
+            short_label: "1+2+4".to_string(),
+            grid_cols: 4,
+            grid_rows: 3,
+            slots: vec![
+                LayoutSlot::new(0, 0, 2, 2),
+                LayoutSlot::new(2, 0, 2, 1),
+                LayoutSlot::new(2, 1, 2, 1),
+                LayoutSlot::new(0, 2, 1, 1),
+                LayoutSlot::new(1, 2, 1, 1),
+                LayoutSlot::new(2, 2, 1, 1),
+                LayoutSlot::new(3, 2, 1, 1),
+            ],
+        },
+        "1+7" => LayoutSpec {
+            id: "1+7".to_string(),
+            label: "1+7 (1 Large + 7, 8 cams)".to_string(),
+            short_label: "1+7".to_string(),
+            grid_cols: 4,
+            grid_rows: 4,
+            slots: vec![
+                LayoutSlot::new(0, 0, 3, 3),
+                LayoutSlot::new(3, 0, 1, 1),
+                LayoutSlot::new(3, 1, 1, 1),
+                LayoutSlot::new(3, 2, 1, 1),
+                LayoutSlot::new(0, 3, 1, 1),
+                LayoutSlot::new(1, 3, 1, 1),
+                LayoutSlot::new(2, 3, 1, 1),
+                LayoutSlot::new(3, 3, 1, 1),
+            ],
+        },
+        "2+6" => LayoutSpec {
+            id: "2+6".to_string(),
+            label: "2+6 (2 Heroes + 6, 8 cams)".to_string(),
+            short_label: "2+6".to_string(),
+            grid_cols: 6,
+            grid_rows: 3,
+            slots: vec![
+                LayoutSlot::new(0, 0, 3, 2),
+                LayoutSlot::new(3, 0, 3, 2),
+                LayoutSlot::new(0, 2, 1, 1),
+                LayoutSlot::new(1, 2, 1, 1),
+                LayoutSlot::new(2, 2, 1, 1),
+                LayoutSlot::new(3, 2, 1, 1),
+                LayoutSlot::new(4, 2, 1, 1),
+                LayoutSlot::new(5, 2, 1, 1),
+            ],
+        },
+        "1+8" => LayoutSpec {
+            id: "1+8".to_string(),
+            label: "1+8 (1 Hero + 8, 9 cams)".to_string(),
+            short_label: "1+8".to_string(),
+            grid_cols: 4,
+            grid_rows: 3,
+            slots: vec![
+                LayoutSlot::new(0, 0, 2, 2),
+                LayoutSlot::new(2, 0, 1, 1),
+                LayoutSlot::new(3, 0, 1, 1),
+                LayoutSlot::new(2, 1, 1, 1),
+                LayoutSlot::new(3, 1, 1, 1),
+                LayoutSlot::new(0, 2, 1, 1),
+                LayoutSlot::new(1, 2, 1, 1),
+                LayoutSlot::new(2, 2, 1, 1),
+                LayoutSlot::new(3, 2, 1, 1),
+            ],
+        },
+        "1+12" => LayoutSpec {
+            id: "1+12".to_string(),
+            label: "1+12 (1 Hero + 12, 13 cams)".to_string(),
+            short_label: "1+12".to_string(),
+            grid_cols: 4,
+            grid_rows: 4,
+            slots: vec![
+                LayoutSlot::new(0, 0, 2, 2),
+                LayoutSlot::new(2, 0, 1, 1),
+                LayoutSlot::new(3, 0, 1, 1),
+                LayoutSlot::new(2, 1, 1, 1),
+                LayoutSlot::new(3, 1, 1, 1),
+                LayoutSlot::new(0, 2, 1, 1),
+                LayoutSlot::new(1, 2, 1, 1),
+                LayoutSlot::new(2, 2, 1, 1),
+                LayoutSlot::new(3, 2, 1, 1),
+                LayoutSlot::new(0, 3, 1, 1),
+                LayoutSlot::new(1, 3, 1, 1),
+                LayoutSlot::new(2, 3, 1, 1),
+                LayoutSlot::new(3, 3, 1, 1),
+            ],
+        },
+        _ => {
+            let cols = (n as f64).sqrt().ceil().max(1.0) as usize;
+            let rows = n.div_ceil(cols).max(1);
+            LayoutSpec {
+                id: "auto".to_string(),
+                label: "Grid Auto (Smart)".to_string(),
+                short_label: "Auto".to_string(),
+                grid_cols: cols,
+                grid_rows: rows,
+                slots: uniform_slots(cols, rows),
+            }
+        }
     }
 }
 
@@ -42,6 +613,9 @@ pub struct AppConfig {
     pub patrol_interval_secs: u64,
     pub camera_names: BTreeMap<usize, String>,
     pub channel_order: Vec<usize>,
+    pub custom_layouts: Vec<CustomLayout>,
+    pub saved_views: Vec<SavedView>,
+    pub active_view: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -80,6 +654,9 @@ impl Default for AppConfig {
             patrol_interval_secs: 8,
             camera_names: BTreeMap::new(),
             channel_order: (1..=12).collect(),
+            custom_layouts: Vec::new(),
+            saved_views: Vec::new(),
+            active_view: None,
         }
     }
 }
@@ -1406,18 +1983,83 @@ impl AppConfig {
     pub fn normalize_channels(&mut self) {
         let n = self.num_cameras.clamp(1, 32);
         self.num_cameras = n;
-        let mut ordered: Vec<usize> = self
-            .channel_order
-            .iter()
-            .copied()
-            .filter(|&ch| ch >= 1 && ch <= n)
-            .collect();
+        let mut ordered = Vec::with_capacity(n);
+        for &ch in &self.channel_order {
+            if ch >= 1 && ch <= n && !ordered.contains(&ch) {
+                ordered.push(ch);
+            }
+        }
         for ch in 1..=n {
             if !ordered.contains(&ch) {
                 ordered.push(ch);
             }
         }
         self.channel_order = ordered;
+
+        let mut normalized_customs: Vec<CustomLayout> =
+            Vec::with_capacity(self.custom_layouts.len());
+        for cl in &self.custom_layouts {
+            let mut candidate = cl.clone();
+            candidate.name = candidate.name.trim().to_string();
+            sort_layout_slots(&mut candidate.slots);
+            if validate_custom_layout(&candidate, true).is_err() {
+                continue;
+            }
+            if let Some(existing) = normalized_customs
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(&candidate.name))
+            {
+                *existing = candidate;
+            } else {
+                normalized_customs.push(candidate);
+            }
+        }
+        self.custom_layouts = normalized_customs;
+        self.layout_mode = self.resolve_layout_mode(&self.layout_mode);
+
+        let mut normalized_views = Vec::with_capacity(self.saved_views.len());
+        for view in &self.saved_views {
+            let trimmed_name = view.name.trim();
+            if trimmed_name.is_empty() {
+                continue;
+            }
+            let mut chs = Vec::new();
+            for &ch in &view.channels {
+                if ch >= 1 && ch <= n && !chs.contains(&ch) {
+                    chs.push(ch);
+                }
+            }
+            if chs.is_empty() {
+                chs = self.channel_order.clone();
+            }
+            let resolved_mode = self.resolve_layout_mode(&view.layout_mode);
+            if let Some(existing) = normalized_views
+                .iter_mut()
+                .find(|v: &&mut SavedView| v.name.eq_ignore_ascii_case(trimmed_name))
+            {
+                existing.layout_mode = resolved_mode;
+                existing.channels = chs;
+            } else {
+                normalized_views.push(SavedView {
+                    name: trimmed_name.to_string(),
+                    layout_mode: resolved_mode,
+                    channels: chs,
+                });
+            }
+        }
+        self.saved_views = normalized_views;
+
+        if let Some(active) = self.active_view.clone() {
+            if let Some(matched) = self
+                .saved_views
+                .iter()
+                .find(|v| v.name.eq_ignore_ascii_case(active.trim()))
+            {
+                self.active_view = Some(matched.name.clone());
+            } else {
+                self.active_view = None;
+            }
+        }
     }
 
     pub fn camera_display_name(&self, channel: usize) -> String {
@@ -1444,30 +2086,244 @@ impl AppConfig {
         self.channel_order = (1..=self.num_cameras.clamp(1, 32)).collect();
     }
 
-    pub fn effective_layout_mode(&self) -> &'static str {
-        let n = self.num_cameras.max(1);
-        match self.layout_mode.trim().to_ascii_lowercase().as_str() {
-            "2x2" if n <= 4 => "2x2",
-            "3x3" if n <= 9 => "3x3",
-            "3x4" if n <= 12 => "3x4",
-            "4x3" if n <= 12 => "4x3",
-            "2x6" if n <= 12 => "2x6",
-            _ => "auto",
+    pub fn resolve_layout_mode(&self, mode: &str) -> String {
+        if let Some(name) = custom_layout_name_from_mode(mode) {
+            if let Some(matched) = self
+                .custom_layouts
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(name))
+            {
+                return custom_layout_mode_id(&matched.name);
+            }
+        }
+        canonical_layout_mode(mode).to_string()
+    }
+
+    pub fn effective_layout_mode(&self) -> String {
+        self.resolve_layout_mode(&self.layout_mode)
+    }
+
+    pub fn active_saved_view(&self) -> Option<&SavedView> {
+        let name = self.active_view.as_deref()?;
+        self.saved_views
+            .iter()
+            .find(|v| v.name.eq_ignore_ascii_case(name.trim()))
+    }
+
+    pub fn layout_spec_for_config_mode(&self, mode: &str) -> LayoutSpec {
+        if let Some(name) = custom_layout_name_from_mode(mode) {
+            if let Some(cl) = self
+                .custom_layouts
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(name))
+            {
+                return LayoutSpec {
+                    id: custom_layout_mode_id(&cl.name),
+                    label: format!(
+                        "{} ({}x{}, {} cams)",
+                        cl.name,
+                        cl.grid_cols,
+                        cl.grid_rows,
+                        cl.slots.len()
+                    ),
+                    short_label: cl.name.clone(),
+                    grid_cols: cl.grid_cols,
+                    grid_rows: cl.grid_rows,
+                    slots: cl.slots.clone(),
+                };
+            }
+        }
+        layout_spec_for_mode(mode, self.num_cameras.max(1))
+    }
+
+    pub fn active_layout_spec(&self) -> LayoutSpec {
+        let mode = self
+            .active_saved_view()
+            .map(|v| v.layout_mode.clone())
+            .unwrap_or_else(|| self.effective_layout_mode());
+        self.layout_spec_for_config_mode(&mode)
+    }
+
+    pub fn save_custom_layout(
+        &mut self,
+        original_name: Option<&str>,
+        mut layout: CustomLayout,
+    ) -> Result<String, LayoutValidationError> {
+        layout.name = layout.name.trim().to_string();
+        sort_layout_slots(&mut layout.slots);
+        validate_custom_layout(&layout, true)?;
+
+        let new_mode_id = custom_layout_mode_id(&layout.name);
+        if let Some(old_name) = original_name {
+            let old_trimmed = old_name.trim();
+            if !old_trimmed.is_empty() && !old_trimmed.eq_ignore_ascii_case(&layout.name) {
+                self.custom_layouts
+                    .retain(|c| !c.name.eq_ignore_ascii_case(old_trimmed));
+                if custom_layout_name_from_mode(&self.layout_mode)
+                    .is_some_and(|n| n.eq_ignore_ascii_case(old_trimmed))
+                {
+                    self.layout_mode = new_mode_id.clone();
+                }
+                for view in &mut self.saved_views {
+                    if custom_layout_name_from_mode(&view.layout_mode)
+                        .is_some_and(|n| n.eq_ignore_ascii_case(old_trimmed))
+                    {
+                        view.layout_mode = new_mode_id.clone();
+                    }
+                }
+            }
+        }
+
+        if let Some(existing) = self
+            .custom_layouts
+            .iter_mut()
+            .find(|c| c.name.eq_ignore_ascii_case(&layout.name))
+        {
+            *existing = layout;
+        } else {
+            self.custom_layouts.push(layout);
+        }
+
+        Ok(new_mode_id)
+    }
+
+    pub fn delete_custom_layout(&mut self, name: &str) {
+        let target = name.trim();
+        if target.is_empty() {
+            return;
+        }
+        self.custom_layouts
+            .retain(|c| !c.name.eq_ignore_ascii_case(target));
+        if custom_layout_name_from_mode(&self.layout_mode)
+            .is_some_and(|n| n.eq_ignore_ascii_case(target))
+        {
+            self.layout_mode = "auto".to_string();
+        }
+        for view in &mut self.saved_views {
+            if custom_layout_name_from_mode(&view.layout_mode)
+                .is_some_and(|n| n.eq_ignore_ascii_case(target))
+            {
+                view.layout_mode = "auto".to_string();
+            }
         }
     }
 
+    pub fn active_channel_list(&self) -> Vec<usize> {
+        let n = self.num_cameras.clamp(1, 32);
+        if let Some(view) = self.active_saved_view() {
+            let filtered: Vec<usize> = view
+                .channels
+                .iter()
+                .copied()
+                .filter(|&ch| ch >= 1 && ch <= n)
+                .collect();
+            if !filtered.is_empty() {
+                return filtered;
+            }
+        }
+        self.channel_order.clone()
+    }
+
+    #[allow(dead_code)]
     pub fn grid_dimensions(&self) -> (usize, usize) {
-        let n = self.num_cameras.max(1);
-        match self.effective_layout_mode() {
-            "2x2" => (2, 2),
-            "3x3" => (3, 3),
-            "3x4" => (3, 4),
-            "4x3" => (4, 3),
-            "2x6" => (2, 6),
-            _ => {
-                let cols = (n as f64).sqrt().ceil() as usize;
-                let rows = n.div_ceil(cols);
-                (rows.max(1), cols.max(1))
+        let spec = self.active_layout_spec();
+        (spec.grid_rows, spec.grid_cols)
+    }
+
+    pub fn upsert_saved_view(&mut self, name: String, layout_mode: String, channels: Vec<usize>) {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let n = self.num_cameras.clamp(1, 32);
+        let mut clean_chs = Vec::new();
+        for ch in channels {
+            if ch >= 1 && ch <= n && !clean_chs.contains(&ch) {
+                clean_chs.push(ch);
+            }
+        }
+        if clean_chs.is_empty() {
+            clean_chs = self.channel_order.clone();
+        }
+        let mode = self.resolve_layout_mode(&layout_mode);
+        if let Some(existing) = self
+            .saved_views
+            .iter_mut()
+            .find(|v| v.name.eq_ignore_ascii_case(&trimmed))
+        {
+            existing.name = trimmed.clone();
+            existing.layout_mode = mode.clone();
+            existing.channels = clean_chs;
+        } else {
+            self.saved_views.push(SavedView {
+                name: trimmed.clone(),
+                layout_mode: mode.clone(),
+                channels: clean_chs,
+            });
+        }
+        self.layout_mode = mode;
+        self.active_view = Some(trimmed);
+    }
+
+    pub fn delete_saved_view(&mut self, name: &str) {
+        let target = name.trim();
+        self.saved_views
+            .retain(|v| !v.name.eq_ignore_ascii_case(target));
+        if self
+            .active_view
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(target))
+        {
+            self.active_view = None;
+        }
+    }
+
+    pub fn swap_active_channels(&mut self, ch_a: usize, ch_b: usize) {
+        if ch_a == ch_b {
+            return;
+        }
+        if let Some(active_name) = self.active_view.clone() {
+            if let Some(view) = self
+                .saved_views
+                .iter_mut()
+                .find(|v| v.name.eq_ignore_ascii_case(active_name.trim()))
+            {
+                if let (Some(idx_a), Some(idx_b)) = (
+                    view.channels.iter().position(|&c| c == ch_a),
+                    view.channels.iter().position(|&c| c == ch_b),
+                ) {
+                    view.channels.swap(idx_a, idx_b);
+                    return;
+                }
+            }
+        }
+        self.swap_channels(ch_a, ch_b);
+    }
+
+    pub fn assign_channel_to_slot(&mut self, slot_global_idx: usize, new_ch: usize) {
+        let n = self.num_cameras.clamp(1, 32);
+        if new_ch < 1 || new_ch > n {
+            return;
+        }
+        if let Some(active_name) = self.active_view.clone() {
+            if let Some(view) = self
+                .saved_views
+                .iter_mut()
+                .find(|v| v.name.eq_ignore_ascii_case(active_name.trim()))
+            {
+                if slot_global_idx < view.channels.len() {
+                    if let Some(other_idx) = view.channels.iter().position(|&c| c == new_ch) {
+                        view.channels.swap(slot_global_idx, other_idx);
+                    } else {
+                        view.channels[slot_global_idx] = new_ch;
+                    }
+                    return;
+                }
+            }
+        }
+        if slot_global_idx < self.channel_order.len() {
+            if let Some(other_idx) = self.channel_order.iter().position(|&c| c == new_ch) {
+                self.channel_order.swap(slot_global_idx, other_idx);
             }
         }
     }
@@ -1738,33 +2594,118 @@ mod tests {
         cfg.num_cameras = 4;
         assert_eq!(cfg.grid_dimensions(), (2, 2));
 
+        // Smaller presets remain unlocked even when num_cameras > preset slots
         cfg.layout_mode = "2X2".to_string();
         assert_eq!(cfg.effective_layout_mode(), "2x2");
         assert_eq!(cfg.grid_dimensions(), (2, 2));
 
-        // Exceeding 2x2 capacity falls back to auto cleanly
-        cfg.num_cameras = 6;
-        assert_eq!(cfg.effective_layout_mode(), "auto");
-        assert_eq!(cfg.grid_dimensions(), (2, 3));
+        cfg.num_cameras = 12;
+        assert_eq!(cfg.effective_layout_mode(), "2x2");
+        assert_eq!(cfg.grid_dimensions(), (2, 2));
 
         cfg.layout_mode = "3x3".to_string();
-        cfg.num_cameras = 8;
         assert_eq!(cfg.effective_layout_mode(), "3x3");
         assert_eq!(cfg.grid_dimensions(), (3, 3));
 
-        cfg.num_cameras = 10;
-        assert_eq!(cfg.effective_layout_mode(), "auto");
+        cfg.layout_mode = "1+2+4".to_string();
+        assert_eq!(cfg.effective_layout_mode(), "1+2+4");
         assert_eq!(cfg.grid_dimensions(), (3, 4));
 
-        cfg.layout_mode = "3x4".to_string();
-        cfg.num_cameras = 16;
+        // Unknown layout falls back to auto cleanly
+        cfg.layout_mode = "unknown-mode".to_string();
         assert_eq!(cfg.effective_layout_mode(), "auto");
-        assert_eq!(cfg.grid_dimensions(), (4, 4));
+        assert_eq!(cfg.grid_dimensions(), (3, 4));
 
         cfg.num_cameras = 5;
         cfg.channel_order = vec![5, 3, 1, 4, 2];
         cfg.reset_channel_order();
         assert_eq!(cfg.channel_order, vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn test_all_layout_presets_tile_grid_cleanly() {
+        for cam_count in [1usize, 4, 7, 8, 9, 12, 16] {
+            for preset_id in all_layout_preset_ids() {
+                let spec = layout_spec_for_mode(preset_id, cam_count);
+                assert!(!spec.slots.is_empty(), "preset {} empty", preset_id);
+                let mut covered = vec![vec![false; spec.grid_cols]; spec.grid_rows];
+                for s in &spec.slots {
+                    assert!(s.col_span >= 1 && s.row_span >= 1);
+                    assert!(
+                        s.col + s.col_span <= spec.grid_cols,
+                        "preset {} slot {:?} exceeds cols {}",
+                        preset_id,
+                        s,
+                        spec.grid_cols
+                    );
+                    assert!(
+                        s.row + s.row_span <= spec.grid_rows,
+                        "preset {} slot {:?} exceeds rows {}",
+                        preset_id,
+                        s,
+                        spec.grid_rows
+                    );
+                    for r in s.row..(s.row + s.row_span) {
+                        for c in s.col..(s.col + s.col_span) {
+                            assert!(
+                                !covered[r][c],
+                                "preset {} overlaps at ({}, {})",
+                                preset_id, c, r
+                            );
+                            covered[r][c] = true;
+                        }
+                    }
+                }
+                let total_covered: usize = covered.iter().flatten().filter(|&&b| b).count();
+                assert_eq!(
+                    total_covered,
+                    spec.grid_cols * spec.grid_rows,
+                    "preset {} has gaps ({} != {})",
+                    preset_id,
+                    total_covered,
+                    spec.grid_cols * spec.grid_rows
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_saved_views_serialization_and_normalization() {
+        // Backward-compatible deserialization when saved_views & active_view are absent
+        let legacy_json = r#"{"layout_mode":"3x4","num_cameras":12}"#;
+        let legacy: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.saved_views.is_empty());
+        assert_eq!(legacy.active_view, None);
+
+        let mut cfg = AppConfig::default();
+        cfg.num_cameras = 12;
+        cfg.upsert_saved_view(
+            "  Entrance Focus ".to_string(),
+            "1+2+4".to_string(),
+            vec![3, 1, 5, 7, 9, 11, 12],
+        );
+        assert_eq!(cfg.active_view.as_deref(), Some("Entrance Focus"));
+        assert_eq!(cfg.active_layout_spec().id, "1+2+4");
+        assert_eq!(cfg.active_channel_list(), vec![3, 1, 5, 7, 9, 11, 12]);
+
+        // Assigning an off-view channel replaces slot, while assigning an in-view channel swaps
+        cfg.assign_channel_to_slot(0, 2);
+        assert_eq!(cfg.active_channel_list(), vec![2, 1, 5, 7, 9, 11, 12]);
+        cfg.assign_channel_to_slot(0, 5);
+        assert_eq!(cfg.active_channel_list(), vec![5, 1, 2, 7, 9, 11, 12]);
+        cfg.swap_active_channels(5, 12);
+        assert_eq!(cfg.active_channel_list(), vec![12, 1, 2, 7, 9, 11, 5]);
+
+        // Shrinking num_cameras prunes out-of-range channels and deduplicates
+        cfg.num_cameras = 6;
+        cfg.normalize_channels();
+        assert_eq!(cfg.active_channel_list(), vec![1, 2, 5]);
+
+        // Deleting active view clears active_view and reverts to channel_order
+        cfg.delete_saved_view("entrance focus");
+        assert_eq!(cfg.active_view, None);
+        assert!(cfg.saved_views.is_empty());
+        assert_eq!(cfg.active_channel_list(), vec![1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
@@ -1834,5 +2775,209 @@ mod tests {
             "http://admin:UltraSecretPass2026!@127.0.0.1:554/stream".to_string();
         let err_msg = leak_attempt.validate_for_save().unwrap_err();
         assert!(!err_msg.contains("UltraSecretPass2026!"));
+    }
+
+    #[test]
+    fn test_custom_layout_validation_and_grid_operations() {
+        let base_slots = uniform_slots(3, 3);
+        let valid = CustomLayout {
+            name: "Yard Focus".to_string(),
+            grid_cols: 3,
+            grid_rows: 3,
+            slots: base_slots.clone(),
+        };
+        assert_eq!(validate_custom_layout(&valid, true), Ok(()));
+
+        // Empty name
+        let mut empty_name = valid.clone();
+        empty_name.name = "   ".to_string();
+        assert_eq!(
+            validate_custom_layout(&empty_name, true),
+            Err(LayoutValidationError::EmptyName)
+        );
+
+        // Invalid dims (0 or >6)
+        let mut bad_dims = valid.clone();
+        bad_dims.grid_cols = 0;
+        assert_eq!(
+            validate_custom_layout(&bad_dims, true),
+            Err(LayoutValidationError::InvalidDimensions { cols: 0, rows: 3 })
+        );
+        bad_dims.grid_cols = 7;
+        assert_eq!(
+            validate_custom_layout(&bad_dims, true),
+            Err(LayoutValidationError::InvalidDimensions { cols: 7, rows: 3 })
+        );
+
+        // No slots
+        let mut no_slots = valid.clone();
+        no_slots.slots.clear();
+        assert_eq!(
+            validate_custom_layout(&no_slots, true),
+            Err(LayoutValidationError::NoSlots)
+        );
+
+        // Zero span
+        let mut zero_span = valid.clone();
+        zero_span.slots[0].col_span = 0;
+        assert_eq!(
+            validate_custom_layout(&zero_span, true),
+            Err(LayoutValidationError::InvalidSpan { slot_idx: 0 })
+        );
+
+        // Out of bounds
+        let mut oob = valid.clone();
+        oob.slots[0].col_span = 4;
+        assert_eq!(
+            validate_custom_layout(&oob, true),
+            Err(LayoutValidationError::OutOfBounds { slot_idx: 0 })
+        );
+
+        // Overlap
+        let overlap = CustomLayout {
+            name: "Overlap".to_string(),
+            grid_cols: 2,
+            grid_rows: 2,
+            slots: vec![
+                LayoutSlot::new(0, 0, 2, 1),
+                LayoutSlot::new(1, 0, 1, 2),
+                LayoutSlot::new(0, 1, 1, 1),
+            ],
+        };
+        assert_eq!(
+            validate_custom_layout(&overlap, true),
+            Err(LayoutValidationError::Overlap {
+                col: 1,
+                row: 0,
+                first_slot: 0,
+                second_slot: 1,
+            })
+        );
+
+        // Gap allowed when require_full_coverage == false, rejected when true
+        let gapped = CustomLayout {
+            name: "Gapped".to_string(),
+            grid_cols: 2,
+            grid_rows: 2,
+            slots: vec![LayoutSlot::new(0, 0, 1, 1), LayoutSlot::new(1, 1, 1, 1)],
+        };
+        assert_eq!(validate_custom_layout(&gapped, false), Ok(()));
+        assert_eq!(
+            validate_custom_layout(&gapped, true),
+            Err(LayoutValidationError::Gap { missing_cells: 2 })
+        );
+
+        // Merge 2x2 in 3x3 -> 1+5 (6 slots)
+        let merged = merge_slots_in_rect(3, 3, &base_slots, 0, 0, 1, 1).unwrap();
+        assert_eq!(merged.len(), 6);
+        assert_eq!(merged[0], LayoutSlot::new(0, 0, 2, 2));
+
+        // Cascading merge: dragging across (1,1)->(2,1) intersects the 2x2 hero (0..=1, 0..=1),
+        // expanding into a 3x2 hero (0,0,3,2) + 3 bottom cells = 4 slots.
+        let cascaded = merge_slots_in_rect(3, 3, &merged, 1, 1, 2, 1).unwrap();
+        assert_eq!(cascaded.len(), 4);
+        assert_eq!(cascaded[0], LayoutSlot::new(0, 0, 3, 2));
+
+        // Merge rejects single-cell selection and OOB coordinates
+        assert!(merge_slots_in_rect(3, 3, &base_slots, 1, 1, 1, 1).is_err());
+        assert!(merge_slots_in_rect(3, 3, &base_slots, 0, 0, 3, 1).is_err());
+
+        // Split hero tile back to unit 1x1 cells
+        let split = split_slot_to_unit_cells(&merged, 0).unwrap();
+        assert_eq!(split, base_slots);
+        // Reject splitting 1x1 or OOB
+        assert!(split_slot_to_unit_cells(&base_slots, 0).is_err());
+        assert!(split_slot_to_unit_cells(&base_slots, 99).is_err());
+
+        // Resize: growing preserves hero & fills uncovered cells; shrinking drops overflowing hero
+        let grown = resize_custom_grid(&merged, 4, 3);
+        assert_eq!(grown[0], LayoutSlot::new(0, 0, 2, 2));
+        assert_eq!(grown.len(), 9); // 1 hero (4 cells) + 8 unit cells = 12 cells
+        let grown_layout = CustomLayout {
+            name: "Grown".to_string(),
+            grid_cols: 4,
+            grid_rows: 3,
+            slots: grown.clone(),
+        };
+        assert_eq!(validate_custom_layout(&grown_layout, true), Ok(()));
+
+        // Shrinking to 2x1 drops the 2x2 hero and fills with 2 unit 1x1 cells
+        let shrunk = resize_custom_grid(&merged, 2, 1);
+        assert_eq!(
+            shrunk,
+            vec![LayoutSlot::new(0, 0, 1, 1), LayoutSlot::new(1, 0, 1, 1)]
+        );
+    }
+
+    #[test]
+    fn test_custom_layout_persistence_rename_delete_and_saved_views() {
+        // Backward-compatible deserialization when custom_layouts is absent
+        let legacy_json = r#"{"layout_mode":"2x2","num_cameras":8}"#;
+        let legacy: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.custom_layouts.is_empty());
+
+        let mut cfg = AppConfig::default();
+        cfg.num_cameras = 12;
+        let slots = merge_slots_in_rect(3, 3, &uniform_slots(3, 3), 0, 0, 1, 1).unwrap();
+        let mode_id = cfg
+            .save_custom_layout(
+                None,
+                CustomLayout {
+                    name: "  Gate Focus ".to_string(),
+                    grid_cols: 3,
+                    grid_rows: 3,
+                    slots: slots.clone(),
+                },
+            )
+            .unwrap();
+        assert_eq!(mode_id, "custom:Gate Focus");
+
+        cfg.layout_mode = mode_id.clone();
+        let spec = cfg.active_layout_spec();
+        assert_eq!(spec.id, "custom:Gate Focus");
+        assert_eq!(spec.short_label, "Gate Focus");
+        assert_eq!(spec.grid_cols, 3);
+        assert_eq!(spec.grid_rows, 3);
+        assert_eq!(spec.slots, slots);
+
+        // SavedView referencing the custom layout resolves properly
+        cfg.upsert_saved_view(
+            "Perimeter".to_string(),
+            mode_id.clone(),
+            vec![4, 5, 6, 7, 8, 9],
+        );
+        assert_eq!(cfg.active_layout_spec().id, "custom:Gate Focus");
+        assert_eq!(cfg.active_channel_list(), vec![4, 5, 6, 7, 8, 9]);
+
+        // Roundtrip JSON + normalize_channels preserves valid custom layout
+        let json = serde_json::to_string(&cfg).unwrap();
+        let mut reloaded: AppConfig = serde_json::from_str(&json).unwrap();
+        reloaded.normalize_channels();
+        assert_eq!(reloaded.custom_layouts.len(), 1);
+        assert_eq!(reloaded.active_layout_spec().id, "custom:Gate Focus");
+
+        // Renaming custom layout updates layout_mode and SavedView references
+        let renamed_id = reloaded
+            .save_custom_layout(
+                Some("Gate Focus"),
+                CustomLayout {
+                    name: "Main Gate".to_string(),
+                    grid_cols: 3,
+                    grid_rows: 3,
+                    slots: slots.clone(),
+                },
+            )
+            .unwrap();
+        assert_eq!(renamed_id, "custom:Main Gate");
+        assert_eq!(reloaded.layout_mode, "custom:Main Gate");
+        assert_eq!(reloaded.saved_views[0].layout_mode, "custom:Main Gate");
+        assert_eq!(reloaded.active_layout_spec().short_label, "Main Gate");
+
+        // Deleting custom layout resets layout_mode & SavedView references back to "auto"
+        reloaded.delete_custom_layout("main gate");
+        assert!(reloaded.custom_layouts.is_empty());
+        assert_eq!(reloaded.layout_mode, "auto");
+        assert_eq!(reloaded.saved_views[0].layout_mode, "auto");
+        assert_eq!(reloaded.active_layout_spec().id, "auto");
     }
 }

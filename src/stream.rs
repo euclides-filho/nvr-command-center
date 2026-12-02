@@ -604,6 +604,18 @@ impl StreamManager {
         }
     }
 
+    /// Marks cameras currently visible in the active grid layout at normal cadence
+    /// while throttling off-screen cameras via `background_eco` (without auto-promoting HD).
+    pub fn set_visible_channels(&self, visible: &[usize]) {
+        for (&ch, slot) in &self.slots {
+            let is_vis = visible.contains(&ch);
+            slot.background_eco.store(!is_vis, Ordering::Release);
+            if !is_vis && slot.auto_promoted_hd.swap(false, Ordering::AcqRel) {
+                slot.request_subtype(1);
+            }
+        }
+    }
+
     pub fn stop_all(&mut self) {
         if let Ok(mut stopped) = self.watchdog_stop.0.lock() {
             *stopped = true;
@@ -1666,5 +1678,39 @@ mod tests {
         let err = report.error.expect("unreachable error");
         assert!(err.starts_with("NVR RTSP unreachable:"));
         assert!(!err.contains("NeverLeakThisScanSecret!"));
+    }
+
+    #[test]
+    fn test_set_visible_channels_throttles_hidden_cameras() {
+        let env_cfg = NvrEnvConfig::default();
+        let p2p_ready = Arc::new(AtomicBool::new(false));
+        let auth_gw = AuthGateway::start(AuthCircuitBreaker::new()).expect("start auth_gw");
+        let mut mgr = StreamManager::new(env_cfg, p2p_ready, auth_gw);
+        for ch in 1..=6 {
+            mgr.slots.insert(ch, FrameSlot::new(ch, 1));
+        }
+
+        // Simulate channel 5 having been auto-promoted to HD during earlier fullscreen
+        mgr.slot(5).unwrap().auto_promoted_hd.store(true, Ordering::Release);
+        mgr.slot(5).unwrap().request_subtype(0);
+
+        mgr.set_visible_channels(&[1, 3, 4]);
+
+        for ch in [1, 3, 4] {
+            assert!(
+                !mgr.slot(ch).unwrap().background_eco.load(Ordering::Acquire),
+                "visible ch {} should not be eco-throttled",
+                ch
+            );
+        }
+        for ch in [2, 5, 6] {
+            assert!(
+                mgr.slot(ch).unwrap().background_eco.load(Ordering::Acquire),
+                "hidden ch {} should be eco-throttled",
+                ch
+            );
+        }
+        assert!(!mgr.slot(5).unwrap().auto_promoted_hd.load(Ordering::Acquire));
+        assert_eq!(mgr.slot(5).unwrap().target_subtype.load(Ordering::Acquire), 1);
     }
 }
