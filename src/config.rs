@@ -14,7 +14,7 @@ use zeroize::Zeroize;
 const MAX_ENV_FILE_BYTES: u64 = 64 * 1024;
 const MAX_CONFIG_JSON_BYTES: u64 = 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GridLayoutConfig {
     pub rows: usize,
     pub cols: usize,
@@ -23,6 +23,269 @@ pub struct GridLayoutConfig {
 impl Default for GridLayoutConfig {
     fn default() -> Self {
         Self { rows: 3, cols: 4 }
+    }
+}
+
+/// Rectangular cell placement within a logical grid (`0..grid_cols`, `0..grid_rows`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutSlot {
+    pub col: usize,
+    pub row: usize,
+    pub col_span: usize,
+    pub row_span: usize,
+}
+
+impl LayoutSlot {
+    pub const fn new(col: usize, row: usize, col_span: usize, row_span: usize) -> Self {
+        Self {
+            col,
+            row,
+            col_span,
+            row_span,
+        }
+    }
+
+    pub fn is_hero(&self) -> bool {
+        self.col_span > 1 || self.row_span > 1
+    }
+}
+
+/// Complete grid layout specification with cell placements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub short_label: &'static str,
+    pub grid_cols: usize,
+    pub grid_rows: usize,
+    pub slots: Vec<LayoutSlot>,
+}
+
+/// Named custom camera view combining a layout preset with an ordered channel list.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedView {
+    pub name: String,
+    pub layout_mode: String,
+    pub channels: Vec<usize>,
+}
+
+#[cfg(test)]
+const ALL_LAYOUT_PRESET_IDS: [&str; 14] = [
+    "auto", "2x2", "2x3", "3x3", "3x4", "4x3", "2x6", "4x4", "1+5", "1+2+4", "1+7", "2+6", "1+8",
+    "1+12",
+];
+
+#[cfg(test)]
+pub fn all_layout_preset_ids() -> &'static [&'static str] {
+    &ALL_LAYOUT_PRESET_IDS
+}
+
+pub fn canonical_layout_mode(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "2x2" => "2x2",
+        "2x3" => "2x3",
+        "3x3" => "3x3",
+        "3x4" => "3x4",
+        "4x3" => "4x3",
+        "2x6" => "2x6",
+        "4x4" => "4x4",
+        "1+5" => "1+5",
+        "1+2+4" => "1+2+4",
+        "1+7" => "1+7",
+        "2+6" => "2+6",
+        "1+8" => "1+8",
+        "1+12" => "1+12",
+        _ => "auto",
+    }
+}
+
+fn uniform_slots(cols: usize, rows: usize) -> Vec<LayoutSlot> {
+    let mut slots = Vec::with_capacity(cols * rows);
+    for r in 0..rows {
+        for c in 0..cols {
+            slots.push(LayoutSlot::new(c, r, 1, 1));
+        }
+    }
+    slots
+}
+
+/// Resolves a layout preset ID and camera count into its grid dimensions and slot placements.
+pub fn layout_spec_for_mode(mode: &str, num_cameras: usize) -> LayoutSpec {
+    let n = num_cameras.max(1);
+    match canonical_layout_mode(mode) {
+        "2x2" => LayoutSpec {
+            id: "2x2",
+            label: "Grid 2x2 (4 cams)",
+            short_label: "2x2",
+            grid_cols: 2,
+            grid_rows: 2,
+            slots: uniform_slots(2, 2),
+        },
+        "2x3" => LayoutSpec {
+            id: "2x3",
+            label: "Grid 2x3 (6 cams)",
+            short_label: "2x3",
+            grid_cols: 3,
+            grid_rows: 2,
+            slots: uniform_slots(3, 2),
+        },
+        "3x3" => LayoutSpec {
+            id: "3x3",
+            label: "Grid 3x3 (9 cams)",
+            short_label: "3x3",
+            grid_cols: 3,
+            grid_rows: 3,
+            slots: uniform_slots(3, 3),
+        },
+        "3x4" => LayoutSpec {
+            id: "3x4",
+            label: "Grid 3x4 (12 cams)",
+            short_label: "3x4",
+            grid_cols: 4,
+            grid_rows: 3,
+            slots: uniform_slots(4, 3),
+        },
+        "4x3" => LayoutSpec {
+            id: "4x3",
+            label: "Grid 4x3 (12 cams)",
+            short_label: "4x3",
+            grid_cols: 3,
+            grid_rows: 4,
+            slots: uniform_slots(3, 4),
+        },
+        "2x6" => LayoutSpec {
+            id: "2x6",
+            label: "Grid 2x6 (Wide, 12 cams)",
+            short_label: "2x6",
+            grid_cols: 6,
+            grid_rows: 2,
+            slots: uniform_slots(6, 2),
+        },
+        "4x4" => LayoutSpec {
+            id: "4x4",
+            label: "Grid 4x4 (16 cams)",
+            short_label: "4x4",
+            grid_cols: 4,
+            grid_rows: 4,
+            slots: uniform_slots(4, 4),
+        },
+        "1+5" => LayoutSpec {
+            id: "1+5",
+            label: "1+5 (1 Hero + 5, 6 cams)",
+            short_label: "1+5",
+            grid_cols: 3,
+            grid_rows: 3,
+            slots: vec![
+                LayoutSlot::new(0, 0, 2, 2),
+                LayoutSlot::new(2, 0, 1, 1),
+                LayoutSlot::new(2, 1, 1, 1),
+                LayoutSlot::new(0, 2, 1, 1),
+                LayoutSlot::new(1, 2, 1, 1),
+                LayoutSlot::new(2, 2, 1, 1),
+            ],
+        },
+        "1+2+4" => LayoutSpec {
+            id: "1+2+4",
+            label: "1+2+4 (1 Hero + 2 Med + 4, 7 cams)",
+            short_label: "1+2+4",
+            grid_cols: 4,
+            grid_rows: 3,
+            slots: vec![
+                LayoutSlot::new(0, 0, 2, 2),
+                LayoutSlot::new(2, 0, 2, 1),
+                LayoutSlot::new(2, 1, 2, 1),
+                LayoutSlot::new(0, 2, 1, 1),
+                LayoutSlot::new(1, 2, 1, 1),
+                LayoutSlot::new(2, 2, 1, 1),
+                LayoutSlot::new(3, 2, 1, 1),
+            ],
+        },
+        "1+7" => LayoutSpec {
+            id: "1+7",
+            label: "1+7 (1 Large + 7, 8 cams)",
+            short_label: "1+7",
+            grid_cols: 4,
+            grid_rows: 4,
+            slots: vec![
+                LayoutSlot::new(0, 0, 3, 3),
+                LayoutSlot::new(3, 0, 1, 1),
+                LayoutSlot::new(3, 1, 1, 1),
+                LayoutSlot::new(3, 2, 1, 1),
+                LayoutSlot::new(0, 3, 1, 1),
+                LayoutSlot::new(1, 3, 1, 1),
+                LayoutSlot::new(2, 3, 1, 1),
+                LayoutSlot::new(3, 3, 1, 1),
+            ],
+        },
+        "2+6" => LayoutSpec {
+            id: "2+6",
+            label: "2+6 (2 Heroes + 6, 8 cams)",
+            short_label: "2+6",
+            grid_cols: 6,
+            grid_rows: 3,
+            slots: vec![
+                LayoutSlot::new(0, 0, 3, 2),
+                LayoutSlot::new(3, 0, 3, 2),
+                LayoutSlot::new(0, 2, 1, 1),
+                LayoutSlot::new(1, 2, 1, 1),
+                LayoutSlot::new(2, 2, 1, 1),
+                LayoutSlot::new(3, 2, 1, 1),
+                LayoutSlot::new(4, 2, 1, 1),
+                LayoutSlot::new(5, 2, 1, 1),
+            ],
+        },
+        "1+8" => LayoutSpec {
+            id: "1+8",
+            label: "1+8 (1 Hero + 8, 9 cams)",
+            short_label: "1+8",
+            grid_cols: 4,
+            grid_rows: 3,
+            slots: vec![
+                LayoutSlot::new(0, 0, 2, 2),
+                LayoutSlot::new(2, 0, 1, 1),
+                LayoutSlot::new(3, 0, 1, 1),
+                LayoutSlot::new(2, 1, 1, 1),
+                LayoutSlot::new(3, 1, 1, 1),
+                LayoutSlot::new(0, 2, 1, 1),
+                LayoutSlot::new(1, 2, 1, 1),
+                LayoutSlot::new(2, 2, 1, 1),
+                LayoutSlot::new(3, 2, 1, 1),
+            ],
+        },
+        "1+12" => LayoutSpec {
+            id: "1+12",
+            label: "1+12 (1 Hero + 12, 13 cams)",
+            short_label: "1+12",
+            grid_cols: 4,
+            grid_rows: 4,
+            slots: vec![
+                LayoutSlot::new(0, 0, 2, 2),
+                LayoutSlot::new(2, 0, 1, 1),
+                LayoutSlot::new(3, 0, 1, 1),
+                LayoutSlot::new(2, 1, 1, 1),
+                LayoutSlot::new(3, 1, 1, 1),
+                LayoutSlot::new(0, 2, 1, 1),
+                LayoutSlot::new(1, 2, 1, 1),
+                LayoutSlot::new(2, 2, 1, 1),
+                LayoutSlot::new(3, 2, 1, 1),
+                LayoutSlot::new(0, 3, 1, 1),
+                LayoutSlot::new(1, 3, 1, 1),
+                LayoutSlot::new(2, 3, 1, 1),
+                LayoutSlot::new(3, 3, 1, 1),
+            ],
+        },
+        _ => {
+            let cols = (n as f64).sqrt().ceil().max(1.0) as usize;
+            let rows = n.div_ceil(cols).max(1);
+            LayoutSpec {
+                id: "auto",
+                label: "Grid Auto (Smart)",
+                short_label: "Auto",
+                grid_cols: cols,
+                grid_rows: rows,
+                slots: uniform_slots(cols, rows),
+            }
+        }
     }
 }
 
@@ -42,6 +305,8 @@ pub struct AppConfig {
     pub patrol_interval_secs: u64,
     pub camera_names: BTreeMap<usize, String>,
     pub channel_order: Vec<usize>,
+    pub saved_views: Vec<SavedView>,
+    pub active_view: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -80,6 +345,8 @@ impl Default for AppConfig {
             patrol_interval_secs: 8,
             camera_names: BTreeMap::new(),
             channel_order: (1..=12).collect(),
+            saved_views: Vec::new(),
+            active_view: None,
         }
     }
 }
@@ -1406,18 +1673,61 @@ impl AppConfig {
     pub fn normalize_channels(&mut self) {
         let n = self.num_cameras.clamp(1, 32);
         self.num_cameras = n;
-        let mut ordered: Vec<usize> = self
-            .channel_order
-            .iter()
-            .copied()
-            .filter(|&ch| ch >= 1 && ch <= n)
-            .collect();
+        let mut ordered = Vec::with_capacity(n);
+        for &ch in &self.channel_order {
+            if ch >= 1 && ch <= n && !ordered.contains(&ch) {
+                ordered.push(ch);
+            }
+        }
         for ch in 1..=n {
             if !ordered.contains(&ch) {
                 ordered.push(ch);
             }
         }
         self.channel_order = ordered;
+
+        let mut normalized_views = Vec::with_capacity(self.saved_views.len());
+        for view in &self.saved_views {
+            let trimmed_name = view.name.trim();
+            if trimmed_name.is_empty() {
+                continue;
+            }
+            let mut chs = Vec::new();
+            for &ch in &view.channels {
+                if ch >= 1 && ch <= n && !chs.contains(&ch) {
+                    chs.push(ch);
+                }
+            }
+            if chs.is_empty() {
+                chs = self.channel_order.clone();
+            }
+            if let Some(existing) = normalized_views
+                .iter_mut()
+                .find(|v: &&mut SavedView| v.name.eq_ignore_ascii_case(trimmed_name))
+            {
+                existing.layout_mode = canonical_layout_mode(&view.layout_mode).to_string();
+                existing.channels = chs;
+            } else {
+                normalized_views.push(SavedView {
+                    name: trimmed_name.to_string(),
+                    layout_mode: canonical_layout_mode(&view.layout_mode).to_string(),
+                    channels: chs,
+                });
+            }
+        }
+        self.saved_views = normalized_views;
+
+        if let Some(active) = self.active_view.clone() {
+            if let Some(matched) = self
+                .saved_views
+                .iter()
+                .find(|v| v.name.eq_ignore_ascii_case(active.trim()))
+            {
+                self.active_view = Some(matched.name.clone());
+            } else {
+                self.active_view = None;
+            }
+        }
     }
 
     pub fn camera_display_name(&self, channel: usize) -> String {
@@ -1445,29 +1755,140 @@ impl AppConfig {
     }
 
     pub fn effective_layout_mode(&self) -> &'static str {
-        let n = self.num_cameras.max(1);
-        match self.layout_mode.trim().to_ascii_lowercase().as_str() {
-            "2x2" if n <= 4 => "2x2",
-            "3x3" if n <= 9 => "3x3",
-            "3x4" if n <= 12 => "3x4",
-            "4x3" if n <= 12 => "4x3",
-            "2x6" if n <= 12 => "2x6",
-            _ => "auto",
+        canonical_layout_mode(&self.layout_mode)
+    }
+
+    pub fn active_saved_view(&self) -> Option<&SavedView> {
+        let name = self.active_view.as_deref()?;
+        self.saved_views
+            .iter()
+            .find(|v| v.name.eq_ignore_ascii_case(name.trim()))
+    }
+
+    pub fn active_layout_spec(&self) -> LayoutSpec {
+        let mode = self
+            .active_saved_view()
+            .map(|v| v.layout_mode.as_str())
+            .unwrap_or_else(|| self.effective_layout_mode());
+        layout_spec_for_mode(mode, self.num_cameras.max(1))
+    }
+
+    pub fn active_channel_list(&self) -> Vec<usize> {
+        let n = self.num_cameras.clamp(1, 32);
+        if let Some(view) = self.active_saved_view() {
+            let filtered: Vec<usize> = view
+                .channels
+                .iter()
+                .copied()
+                .filter(|&ch| ch >= 1 && ch <= n)
+                .collect();
+            if !filtered.is_empty() {
+                return filtered;
+            }
+        }
+        self.channel_order.clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn grid_dimensions(&self) -> (usize, usize) {
+        let spec = self.active_layout_spec();
+        (spec.grid_rows, spec.grid_cols)
+    }
+
+    pub fn upsert_saved_view(&mut self, name: String, layout_mode: String, channels: Vec<usize>) {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let n = self.num_cameras.clamp(1, 32);
+        let mut clean_chs = Vec::new();
+        for ch in channels {
+            if ch >= 1 && ch <= n && !clean_chs.contains(&ch) {
+                clean_chs.push(ch);
+            }
+        }
+        if clean_chs.is_empty() {
+            clean_chs = self.channel_order.clone();
+        }
+        let mode = canonical_layout_mode(&layout_mode).to_string();
+        if let Some(existing) = self
+            .saved_views
+            .iter_mut()
+            .find(|v| v.name.eq_ignore_ascii_case(&trimmed))
+        {
+            existing.name = trimmed.clone();
+            existing.layout_mode = mode.clone();
+            existing.channels = clean_chs;
+        } else {
+            self.saved_views.push(SavedView {
+                name: trimmed.clone(),
+                layout_mode: mode.clone(),
+                channels: clean_chs,
+            });
+        }
+        self.layout_mode = mode;
+        self.active_view = Some(trimmed);
+    }
+
+    pub fn delete_saved_view(&mut self, name: &str) {
+        let target = name.trim();
+        self.saved_views
+            .retain(|v| !v.name.eq_ignore_ascii_case(target));
+        if self
+            .active_view
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(target))
+        {
+            self.active_view = None;
         }
     }
 
-    pub fn grid_dimensions(&self) -> (usize, usize) {
-        let n = self.num_cameras.max(1);
-        match self.effective_layout_mode() {
-            "2x2" => (2, 2),
-            "3x3" => (3, 3),
-            "3x4" => (3, 4),
-            "4x3" => (4, 3),
-            "2x6" => (2, 6),
-            _ => {
-                let cols = (n as f64).sqrt().ceil() as usize;
-                let rows = n.div_ceil(cols);
-                (rows.max(1), cols.max(1))
+    pub fn swap_active_channels(&mut self, ch_a: usize, ch_b: usize) {
+        if ch_a == ch_b {
+            return;
+        }
+        if let Some(active_name) = self.active_view.clone() {
+            if let Some(view) = self
+                .saved_views
+                .iter_mut()
+                .find(|v| v.name.eq_ignore_ascii_case(active_name.trim()))
+            {
+                if let (Some(idx_a), Some(idx_b)) = (
+                    view.channels.iter().position(|&c| c == ch_a),
+                    view.channels.iter().position(|&c| c == ch_b),
+                ) {
+                    view.channels.swap(idx_a, idx_b);
+                    return;
+                }
+            }
+        }
+        self.swap_channels(ch_a, ch_b);
+    }
+
+    pub fn assign_channel_to_slot(&mut self, slot_global_idx: usize, new_ch: usize) {
+        let n = self.num_cameras.clamp(1, 32);
+        if new_ch < 1 || new_ch > n {
+            return;
+        }
+        if let Some(active_name) = self.active_view.clone() {
+            if let Some(view) = self
+                .saved_views
+                .iter_mut()
+                .find(|v| v.name.eq_ignore_ascii_case(active_name.trim()))
+            {
+                if slot_global_idx < view.channels.len() {
+                    if let Some(other_idx) = view.channels.iter().position(|&c| c == new_ch) {
+                        view.channels.swap(slot_global_idx, other_idx);
+                    } else {
+                        view.channels[slot_global_idx] = new_ch;
+                    }
+                    return;
+                }
+            }
+        }
+        if slot_global_idx < self.channel_order.len() {
+            if let Some(other_idx) = self.channel_order.iter().position(|&c| c == new_ch) {
+                self.channel_order.swap(slot_global_idx, other_idx);
             }
         }
     }
@@ -1738,33 +2159,118 @@ mod tests {
         cfg.num_cameras = 4;
         assert_eq!(cfg.grid_dimensions(), (2, 2));
 
+        // Smaller presets remain unlocked even when num_cameras > preset slots
         cfg.layout_mode = "2X2".to_string();
         assert_eq!(cfg.effective_layout_mode(), "2x2");
         assert_eq!(cfg.grid_dimensions(), (2, 2));
 
-        // Exceeding 2x2 capacity falls back to auto cleanly
-        cfg.num_cameras = 6;
-        assert_eq!(cfg.effective_layout_mode(), "auto");
-        assert_eq!(cfg.grid_dimensions(), (2, 3));
+        cfg.num_cameras = 12;
+        assert_eq!(cfg.effective_layout_mode(), "2x2");
+        assert_eq!(cfg.grid_dimensions(), (2, 2));
 
         cfg.layout_mode = "3x3".to_string();
-        cfg.num_cameras = 8;
         assert_eq!(cfg.effective_layout_mode(), "3x3");
         assert_eq!(cfg.grid_dimensions(), (3, 3));
 
-        cfg.num_cameras = 10;
-        assert_eq!(cfg.effective_layout_mode(), "auto");
+        cfg.layout_mode = "1+2+4".to_string();
+        assert_eq!(cfg.effective_layout_mode(), "1+2+4");
         assert_eq!(cfg.grid_dimensions(), (3, 4));
 
-        cfg.layout_mode = "3x4".to_string();
-        cfg.num_cameras = 16;
+        // Unknown layout falls back to auto cleanly
+        cfg.layout_mode = "unknown-mode".to_string();
         assert_eq!(cfg.effective_layout_mode(), "auto");
-        assert_eq!(cfg.grid_dimensions(), (4, 4));
+        assert_eq!(cfg.grid_dimensions(), (3, 4));
 
         cfg.num_cameras = 5;
         cfg.channel_order = vec![5, 3, 1, 4, 2];
         cfg.reset_channel_order();
         assert_eq!(cfg.channel_order, vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn test_all_layout_presets_tile_grid_cleanly() {
+        for cam_count in [1usize, 4, 7, 8, 9, 12, 16] {
+            for preset_id in all_layout_preset_ids() {
+                let spec = layout_spec_for_mode(preset_id, cam_count);
+                assert!(!spec.slots.is_empty(), "preset {} empty", preset_id);
+                let mut covered = vec![vec![false; spec.grid_cols]; spec.grid_rows];
+                for s in &spec.slots {
+                    assert!(s.col_span >= 1 && s.row_span >= 1);
+                    assert!(
+                        s.col + s.col_span <= spec.grid_cols,
+                        "preset {} slot {:?} exceeds cols {}",
+                        preset_id,
+                        s,
+                        spec.grid_cols
+                    );
+                    assert!(
+                        s.row + s.row_span <= spec.grid_rows,
+                        "preset {} slot {:?} exceeds rows {}",
+                        preset_id,
+                        s,
+                        spec.grid_rows
+                    );
+                    for r in s.row..(s.row + s.row_span) {
+                        for c in s.col..(s.col + s.col_span) {
+                            assert!(
+                                !covered[r][c],
+                                "preset {} overlaps at ({}, {})",
+                                preset_id, c, r
+                            );
+                            covered[r][c] = true;
+                        }
+                    }
+                }
+                let total_covered: usize = covered.iter().flatten().filter(|&&b| b).count();
+                assert_eq!(
+                    total_covered,
+                    spec.grid_cols * spec.grid_rows,
+                    "preset {} has gaps ({} != {})",
+                    preset_id,
+                    total_covered,
+                    spec.grid_cols * spec.grid_rows
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_saved_views_serialization_and_normalization() {
+        // Backward-compatible deserialization when saved_views & active_view are absent
+        let legacy_json = r#"{"layout_mode":"3x4","num_cameras":12}"#;
+        let legacy: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.saved_views.is_empty());
+        assert_eq!(legacy.active_view, None);
+
+        let mut cfg = AppConfig::default();
+        cfg.num_cameras = 12;
+        cfg.upsert_saved_view(
+            "  Entrance Focus ".to_string(),
+            "1+2+4".to_string(),
+            vec![3, 1, 5, 7, 9, 11, 12],
+        );
+        assert_eq!(cfg.active_view.as_deref(), Some("Entrance Focus"));
+        assert_eq!(cfg.active_layout_spec().id, "1+2+4");
+        assert_eq!(cfg.active_channel_list(), vec![3, 1, 5, 7, 9, 11, 12]);
+
+        // Assigning an off-view channel replaces slot, while assigning an in-view channel swaps
+        cfg.assign_channel_to_slot(0, 2);
+        assert_eq!(cfg.active_channel_list(), vec![2, 1, 5, 7, 9, 11, 12]);
+        cfg.assign_channel_to_slot(0, 5);
+        assert_eq!(cfg.active_channel_list(), vec![5, 1, 2, 7, 9, 11, 12]);
+        cfg.swap_active_channels(5, 12);
+        assert_eq!(cfg.active_channel_list(), vec![12, 1, 2, 7, 9, 11, 5]);
+
+        // Shrinking num_cameras prunes out-of-range channels and deduplicates
+        cfg.num_cameras = 6;
+        cfg.normalize_channels();
+        assert_eq!(cfg.active_channel_list(), vec![1, 2, 5]);
+
+        // Deleting active view clears active_view and reverts to channel_order
+        cfg.delete_saved_view("entrance focus");
+        assert_eq!(cfg.active_view, None);
+        assert!(cfg.saved_views.is_empty());
+        assert_eq!(cfg.active_channel_list(), vec![1, 2, 3, 4, 5, 6]);
     }
 
     #[test]

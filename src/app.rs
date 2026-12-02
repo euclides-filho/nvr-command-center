@@ -1,8 +1,8 @@
 use crate::auth_gateway::{AuthCircuitBreaker, AuthGateway};
 use crate::config::{
-    create_private_file_exclusive, ensure_private_dir, expand_tilde,
-    reject_any_symlink_component, resolve_trusted_binary, save_env_config, AppConfig,
-    NvrEnvConfig,
+    create_private_file_exclusive, ensure_private_dir, expand_tilde, layout_spec_for_mode,
+    reject_any_symlink_component, resolve_trusted_binary, save_env_config, AppConfig, LayoutSlot,
+    LayoutSpec, NvrEnvConfig,
 };
 use crate::nvr_api::{epoch_ms_to_local_naive, local_naive_to_epoch_ms, NvrHttpClient};
 use crate::p2p::{is_lan_reachable, P2PTunnelManager};
@@ -147,6 +147,7 @@ fn advance_chord(state: &mut Option<(Key, u8, Instant)>, key: Key, now: Instant)
     count
 }
 
+#[cfg(test)]
 fn move_grid_selection(
     order: &[usize],
     cols: usize,
@@ -180,6 +181,114 @@ fn move_grid_selection(
     }
 
     order.get(idx).copied()
+}
+
+/// Computes the pixel `Rect` for a grid `LayoutSlot` inside `avail` with `gap` spacing.
+fn compute_slot_rect(
+    avail: Rect,
+    grid_cols: usize,
+    grid_rows: usize,
+    gap: f32,
+    slot: LayoutSlot,
+) -> Rect {
+    let cols = grid_cols.max(1) as f32;
+    let rows = grid_rows.max(1) as f32;
+    let cell_w = ((avail.width() - gap * (cols - 1.0)) / cols).max(40.0);
+    let cell_h = ((avail.height() - gap * (rows - 1.0)) / rows).max(30.0);
+    let x = avail.min.x + slot.col as f32 * (cell_w + gap);
+    let y = avail.min.y + slot.row as f32 * (cell_h + gap);
+    let w = (slot.col_span.max(1) as f32) * cell_w
+        + (slot.col_span.saturating_sub(1) as f32) * gap;
+    let h = (slot.row_span.max(1) as f32) * cell_h
+        + (slot.row_span.saturating_sub(1) as f32) * gap;
+    Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h))
+}
+
+/// Spatial keyboard selection across arbitrary (potentially asymmetric/mixed-size) slots.
+fn move_spatial_selection(
+    slots: &[(LayoutSlot, usize)],
+    current: Option<usize>,
+    dr: isize,
+    dc: isize,
+) -> Option<usize> {
+    if slots.is_empty() {
+        return None;
+    }
+    let cur_idx = current
+        .and_then(|ch| slots.iter().position(|(_, c)| *c == ch))
+        .unwrap_or(0);
+    if dr == 0 && dc == 0 {
+        return Some(slots[cur_idx].1);
+    }
+
+    let cur_slot = slots[cur_idx].0;
+    let cur_cx = cur_slot.col as f32 + cur_slot.col_span.max(1) as f32 * 0.5;
+    let cur_cy = cur_slot.row as f32 + cur_slot.row_span.max(1) as f32 * 0.5;
+    let cur_x0 = cur_slot.col as f32;
+    let cur_x1 = (cur_slot.col + cur_slot.col_span.max(1)) as f32;
+    let cur_y0 = cur_slot.row as f32;
+    let cur_y1 = (cur_slot.row + cur_slot.row_span.max(1)) as f32;
+
+    let mut best_forward: Option<((u8, i32, i32), usize)> = None;
+    let mut best_wrap: Option<((u8, i32, i32), usize)> = None;
+
+    for (idx, (s, ch)) in slots.iter().enumerate() {
+        if idx == cur_idx {
+            continue;
+        }
+        let cx = s.col as f32 + s.col_span.max(1) as f32 * 0.5;
+        let cy = s.row as f32 + s.row_span.max(1) as f32 * 0.5;
+        let x0 = s.col as f32;
+        let x1 = (s.col + s.col_span.max(1)) as f32;
+        let y0 = s.row as f32;
+        let y1 = (s.row + s.row_span.max(1)) as f32;
+
+        if dc != 0 {
+            let dir = dc.signum() as f32;
+            let primary_delta = (cx - cur_cx) * dir;
+            let ortho_overlap = y0 < cur_y1 - 0.01 && y1 > cur_y0 + 0.01;
+            let ortho_dist = ((cy - cur_cy).abs() * 100.0) as i32;
+            let overlap_rank = if ortho_overlap { 0u8 } else { 1u8 };
+
+            if primary_delta > 0.05 {
+                let key = (overlap_rank, (primary_delta * 100.0) as i32, ortho_dist);
+                if best_forward.as_ref().is_none_or(|(k, _)| key < *k) {
+                    best_forward = Some((key, *ch));
+                }
+            } else {
+                // Wrap to furthest opposite-edge candidate on the matching row band
+                let wrap_edge = if dc > 0 { cx } else { -cx };
+                let key = (overlap_rank, (wrap_edge * 100.0) as i32, ortho_dist);
+                if best_wrap.as_ref().is_none_or(|(k, _)| key < *k) {
+                    best_wrap = Some((key, *ch));
+                }
+            }
+        } else if dr != 0 {
+            let dir = dr.signum() as f32;
+            let primary_delta = (cy - cur_cy) * dir;
+            let ortho_overlap = x0 < cur_x1 - 0.01 && x1 > cur_x0 + 0.01;
+            let ortho_dist = ((cx - cur_cx).abs() * 100.0) as i32;
+            let overlap_rank = if ortho_overlap { 0u8 } else { 1u8 };
+
+            if primary_delta > 0.05 {
+                let key = (overlap_rank, (primary_delta * 100.0) as i32, ortho_dist);
+                if best_forward.as_ref().is_none_or(|(k, _)| key < *k) {
+                    best_forward = Some((key, *ch));
+                }
+            } else {
+                let wrap_edge = if dr > 0 { cy } else { -cy };
+                let key = (overlap_rank, (wrap_edge * 100.0) as i32, ortho_dist);
+                if best_wrap.as_ref().is_none_or(|(k, _)| key < *k) {
+                    best_wrap = Some((key, *ch));
+                }
+            }
+        }
+    }
+
+    best_forward
+        .or(best_wrap)
+        .map(|(_, ch)| ch)
+        .or(Some(slots[cur_idx].1))
 }
 
 fn resolve_live_target_channel(
@@ -854,6 +963,13 @@ pub struct CameraViewerApp {
     rename_input: String,
     rename_just_opened: bool,
 
+    live_page: usize,
+    arrange_mode: bool,
+    dragging_channel: Option<usize>,
+    show_save_view_modal: bool,
+    save_view_name_input: String,
+    save_view_just_opened: bool,
+
     toasts: VecDeque<ToastItem>,
     next_toast_id: u64,
     shutter_flash_until: BTreeMap<usize, Instant>,
@@ -938,7 +1054,7 @@ impl CameraViewerApp {
 
         let app_cfg = AppConfig::load_and_sync(&env_cfg);
         let edit_app_cfg = app_cfg.clone();
-        let initial_selected = app_cfg.channel_order.first().copied();
+        let initial_selected = app_cfg.active_channel_list().first().copied();
         let p2p_connected = p2p_mgr.is_connected_handle();
         let mut stream_mgr = StreamManager::new(
             env_cfg.clone(),
@@ -947,6 +1063,10 @@ impl CameraViewerApp {
         );
         if !is_unconfigured {
             stream_mgr.start_streams(app_cfg.num_cameras);
+            let spec = app_cfg.active_layout_spec();
+            let active_chs = app_cfg.active_channel_list();
+            let vis_chs: Vec<usize> = active_chs.into_iter().take(spec.slots.len()).collect();
+            stream_mgr.set_visible_channels(&vis_chs);
         }
 
         let playback_mgr = PlaybackManager::new(
@@ -1008,6 +1128,12 @@ impl CameraViewerApp {
             rename_modal_channel: None,
             rename_input: String::new(),
             rename_just_opened: false,
+            live_page: 0,
+            arrange_mode: false,
+            dragging_channel: None,
+            show_save_view_modal: false,
+            save_view_name_input: String::new(),
+            save_view_just_opened: false,
             toasts,
             next_toast_id,
             shutter_flash_until: BTreeMap::new(),
@@ -1055,6 +1181,38 @@ impl CameraViewerApp {
         }
     }
 
+    fn live_layout_pagination(&self) -> (LayoutSpec, Vec<usize>, usize, usize) {
+        let spec = self.app_cfg.active_layout_spec();
+        let active_channels = self.app_cfg.active_channel_list();
+        let slot_count = spec.slots.len().max(1);
+        let total_pages = active_channels.len().div_ceil(slot_count).max(1);
+        let page = self.live_page.min(total_pages - 1);
+        (spec, active_channels, page, total_pages)
+    }
+
+    fn visible_live_slots(&self) -> Vec<(LayoutSlot, usize)> {
+        let (spec, active_channels, page, _) = self.live_layout_pagination();
+        let slot_count = spec.slots.len().max(1);
+        let start = page * slot_count;
+        spec.slots
+            .iter()
+            .copied()
+            .zip(active_channels.into_iter().skip(start))
+            .collect()
+    }
+
+    fn sync_live_stream_visibility(&self) {
+        if self.playback_mgr.is_active() || self.fullscreen_channel.is_some() {
+            return;
+        }
+        let visible_chs: Vec<usize> = self
+            .visible_live_slots()
+            .into_iter()
+            .map(|(_, ch)| ch)
+            .collect();
+        self.stream_mgr.set_visible_channels(&visible_chs);
+    }
+
     fn active_target_channel(&self) -> Option<usize> {
         if self.playback_mgr.is_active() {
             if self.playback_mgr.is_sync_2x2() {
@@ -1076,12 +1234,22 @@ impl CameraViewerApp {
                 .or(self.selected_channel)
                 .or_else(|| self.app_cfg.channel_order.first().copied());
         }
+        let visible_order: Vec<usize> = self
+            .visible_live_slots()
+            .into_iter()
+            .map(|(_, ch)| ch)
+            .collect();
+        let order_ref = if visible_order.is_empty() {
+            self.app_cfg.channel_order.clone()
+        } else {
+            visible_order
+        };
         resolve_live_target_channel(
             self.fullscreen_channel,
             self.selected_channel,
             self.hovered_channel,
             self.use_hover_target,
-            &self.app_cfg.channel_order,
+            &order_ref,
         )
     }
 
@@ -1447,13 +1615,15 @@ impl CameraViewerApp {
         } else {
             self.stream_mgr
                 .set_fullscreen_focus(None, self.app_cfg.fullscreen_auto_hd);
-            self.stream_mgr.set_window_minimized_eco(false);
+            self.sync_live_stream_visibility();
         }
     }
 
     fn enter_playback_single(&mut self, channel: usize, preserve_playhead: bool) {
         let ch = channel.clamp(1, self.app_cfg.num_cameras.max(1));
         self.patrol_active = false;
+        self.arrange_mode = false;
+        self.dragging_channel = None;
         self.minimized_paused_playback = false;
         self.selected_channel = Some(ch);
         if self.fullscreen_channel.is_some() {
@@ -1545,6 +1715,8 @@ impl CameraViewerApp {
         }
 
         self.patrol_active = false;
+        self.arrange_mode = false;
+        self.dragging_channel = None;
         self.minimized_paused_playback = false;
         self.selected_channel = Some(primary);
         let start_ms = if self.playback_mgr.is_active() {
@@ -1601,14 +1773,7 @@ impl CameraViewerApp {
                 self.stream_mgr.set_all_paused(false);
             }
         }
-        if let Some(fs_ch) = self.fullscreen_channel {
-            self.stream_mgr
-                .set_fullscreen_focus(Some(fs_ch), self.app_cfg.fullscreen_auto_hd);
-        } else {
-            self.stream_mgr
-                .set_fullscreen_focus(None, self.app_cfg.fullscreen_auto_hd);
-            self.stream_mgr.set_window_minimized_eco(false);
-        }
+        self.restore_live_stream_governor();
         self.show_toast_kind(ToastKind::Info, "Returned to Live Edge");
     }
 
@@ -1785,6 +1950,8 @@ impl CameraViewerApp {
         if self.playback_mgr.is_active() {
             self.exit_playback_to_live();
         }
+        self.arrange_mode = false;
+        self.dragging_channel = None;
         self.fullscreen_channel = Some(channel);
         self.selected_channel = Some(channel);
         self.stream_mgr
@@ -1796,6 +1963,7 @@ impl CameraViewerApp {
         self.patrol_active = false;
         self.stream_mgr
             .set_fullscreen_focus(None, self.app_cfg.fullscreen_auto_hd);
+        self.sync_live_stream_visibility();
     }
 
     fn toggle_single_view_on(&mut self, channel: usize) {
@@ -2166,21 +2334,22 @@ impl CameraViewerApp {
             return;
         };
 
-        let (rows, cols) = self.app_cfg.grid_dimensions();
-        let tile_w = 480u32;
-        let tile_h = 270u32;
+        let (spec, _, _, _) = self.live_layout_pagination();
+        let visible_slots = self.visible_live_slots();
+        let base_w = (1920 / spec.grid_cols.max(1) as u32).clamp(240, 640);
+        let base_h = (1080 / spec.grid_rows.max(1) as u32).clamp(135, 360);
         let mut canvas = RgbaImage::from_pixel(
-            cols as u32 * tile_w,
-            rows as u32 * tile_h,
+            spec.grid_cols.max(1) as u32 * base_w,
+            spec.grid_rows.max(1) as u32 * base_h,
             Rgba([9, 9, 11, 255]),
         );
         let mut captured_channels = Vec::new();
 
-        for (idx, &ch) in self.app_cfg.channel_order.iter().enumerate() {
-            let r = (idx / cols) as u32;
-            let c = (idx % cols) as u32;
-            if r >= rows as u32 {
-                break;
+        for (layout_slot, ch) in visible_slots {
+            if layout_slot.col + layout_slot.col_span > spec.grid_cols
+                || layout_slot.row + layout_slot.row_span > spec.grid_rows
+            {
+                continue;
             }
             let Some(slot) = self.stream_mgr.slot(ch) else {
                 continue;
@@ -2194,13 +2363,15 @@ impl CameraViewerApp {
             captured_channels.push(ch);
             let src_w = guard.width;
             let src_h = guard.height;
-            let ox = c * tile_w;
-            let oy = r * tile_h;
+            let ox = layout_slot.col as u32 * base_w;
+            let oy = layout_slot.row as u32 * base_h;
+            let dst_w = layout_slot.col_span.max(1) as u32 * base_w;
+            let dst_h = layout_slot.row_span.max(1) as u32 * base_h;
 
-            for ty in 0..tile_h {
-                let sy = (ty * src_h / tile_h).min(src_h - 1);
-                for tx in 0..tile_w {
-                    let sx = (tx * src_w / tile_w).min(src_w - 1);
+            for ty in 0..dst_h {
+                let sy = (ty * src_h / dst_h).min(src_h - 1);
+                for tx in 0..dst_w {
+                    let sx = (tx * src_w / dst_w).min(src_w - 1);
                     let s_idx = ((sy * src_w + sx) * 4) as usize;
                     if s_idx + 3 < guard.rgba.len() {
                         canvas.put_pixel(
@@ -2253,6 +2424,8 @@ impl CameraViewerApp {
         next_app_cfg.num_cameras = self.edit_env_cfg.num_cameras;
         next_app_cfg.layout_mode = self.app_cfg.layout_mode.clone();
         next_app_cfg.channel_order = self.app_cfg.channel_order.clone();
+        next_app_cfg.saved_views = self.app_cfg.saved_views.clone();
+        next_app_cfg.active_view = self.app_cfg.active_view.clone();
         next_app_cfg.normalize_channels();
         // Trim and prune blank or unchanged default "Camera N" entries
         next_app_cfg.camera_names = normalized_camera_names(&next_app_cfg);
@@ -2310,6 +2483,7 @@ impl CameraViewerApp {
                         .set_fullscreen_focus(Some(fs_ch), self.app_cfg.fullscreen_auto_hd);
                 }
             }
+            self.restore_live_stream_governor();
             self.show_toast_kind(ToastKind::Success, "Saved preferences & camera names");
         }
         true
@@ -2624,7 +2798,8 @@ impl CameraViewerApp {
     fn should_show_top_bar(&self, ctx: &egui::Context) -> bool {
         let modal_blocking = self.show_settings
             || self.show_shortcuts_modal
-            || self.rename_modal_channel.is_some();
+            || self.rename_modal_channel.is_some()
+            || self.show_save_view_modal;
         if (self.zen_mode || self.os_fullscreen) && modal_blocking {
             return false;
         }
@@ -2649,7 +2824,8 @@ impl CameraViewerApp {
         }
         let modal_blocking = self.show_settings
             || self.show_shortcuts_modal
-            || self.rename_modal_channel.is_some();
+            || self.rename_modal_channel.is_some()
+            || self.show_save_view_modal;
         if (self.zen_mode || self.os_fullscreen) && modal_blocking {
             return false;
         }
@@ -2716,6 +2892,9 @@ impl CameraViewerApp {
             } else if self.rename_modal_channel.is_some() {
                 self.rename_modal_channel = None;
                 self.rename_just_opened = false;
+            } else if self.show_save_view_modal {
+                self.show_save_view_modal = false;
+                self.save_view_just_opened = false;
             } else if self.show_settings {
                 let had_dirty = self.edit_env_cfg != self.env_cfg
                     || !app_configs_equal_editable(&self.edit_app_cfg, &self.app_cfg);
@@ -2781,6 +2960,10 @@ impl CameraViewerApp {
                         self.app_cfg.camera_display_name(active_ch)
                     ),
                 );
+            } else if self.arrange_mode || self.dragging_channel.is_some() {
+                self.arrange_mode = false;
+                self.dragging_channel = None;
+                self.show_toast_kind(ToastKind::Info, "Exited Arrange Mode");
             } else if self.zen_mode {
                 self.zen_mode = false;
                 self.show_toast_kind(ToastKind::Info, "Command bar visible");
@@ -2804,6 +2987,7 @@ impl CameraViewerApp {
 
         if self.show_settings
             || self.rename_modal_channel.is_some()
+            || self.show_save_view_modal
             || self.timeline_ui.is_any_popup_open()
             || ctx.memory(|m| m.any_popup_open())
             || ctx.is_context_menu_open()
@@ -3242,64 +3426,59 @@ impl CameraViewerApp {
                     self.cycle_fullscreen(-1);
                 }
             } else {
-                let (_, cols) = self.app_cfg.grid_dimensions();
+                let visible_slots = self.visible_live_slots();
+                let (_, _, page, total_pages) = self.live_layout_pagination();
                 if i.key_pressed(Key::ArrowLeft) {
                     self.use_hover_target = false;
-                    self.selected_channel = move_grid_selection(
-                        &self.app_cfg.channel_order,
-                        cols,
-                        self.selected_channel,
-                        0,
-                        -1,
-                    );
+                    self.selected_channel =
+                        move_spatial_selection(&visible_slots, self.selected_channel, 0, -1);
                 } else if i.key_pressed(Key::ArrowRight) {
                     self.use_hover_target = false;
-                    self.selected_channel = move_grid_selection(
-                        &self.app_cfg.channel_order,
-                        cols,
-                        self.selected_channel,
-                        0,
-                        1,
-                    );
+                    self.selected_channel =
+                        move_spatial_selection(&visible_slots, self.selected_channel, 0, 1);
                 } else if i.key_pressed(Key::ArrowUp) {
                     self.use_hover_target = false;
-                    self.selected_channel = move_grid_selection(
-                        &self.app_cfg.channel_order,
-                        cols,
-                        self.selected_channel,
-                        -1,
-                        0,
-                    );
+                    self.selected_channel =
+                        move_spatial_selection(&visible_slots, self.selected_channel, -1, 0);
                 } else if i.key_pressed(Key::ArrowDown) {
                     self.use_hover_target = false;
-                    self.selected_channel = move_grid_selection(
-                        &self.app_cfg.channel_order,
-                        cols,
-                        self.selected_channel,
-                        1,
-                        0,
-                    );
+                    self.selected_channel =
+                        move_spatial_selection(&visible_slots, self.selected_channel, 1, 0);
+                } else if bare && total_pages > 1 && i.key_pressed(Key::PageUp) {
+                    self.live_page = (page + total_pages - 1) % total_pages;
+                    self.sync_live_stream_visibility();
+                    let new_vis = self.visible_live_slots();
+                    if self.selected_channel.is_none_or(|sel| !new_vis.iter().any(|(_, c)| *c == sel)) {
+                        self.selected_channel = new_vis.first().map(|(_, c)| *c);
+                    }
+                } else if bare && total_pages > 1 && i.key_pressed(Key::PageDown) {
+                    self.live_page = (page + 1) % total_pages;
+                    self.sync_live_stream_visibility();
+                    let new_vis = self.visible_live_slots();
+                    if self.selected_channel.is_none_or(|sel| !new_vis.iter().any(|(_, c)| *c == sel)) {
+                        self.selected_channel = new_vis.first().map(|(_, c)| *c);
+                    }
                 } else if bare && i.key_pressed(Key::OpenBracket) {
                     self.use_hover_target = false;
-                    let len = self.app_cfg.channel_order.len();
+                    let len = visible_slots.len();
                     if len > 0 {
                         let cur_idx = self
                             .selected_channel
-                            .and_then(|ch| self.app_cfg.channel_order.iter().position(|&c| c == ch))
+                            .and_then(|ch| visible_slots.iter().position(|(_, c)| *c == ch))
                             .unwrap_or(0);
                         let prev_idx = (cur_idx as isize - 1).rem_euclid(len as isize) as usize;
-                        self.selected_channel = Some(self.app_cfg.channel_order[prev_idx]);
+                        self.selected_channel = Some(visible_slots[prev_idx].1);
                     }
                 } else if bare && i.key_pressed(Key::CloseBracket) {
                     self.use_hover_target = false;
-                    let len = self.app_cfg.channel_order.len();
+                    let len = visible_slots.len();
                     if len > 0 {
                         let cur_idx = self
                             .selected_channel
-                            .and_then(|ch| self.app_cfg.channel_order.iter().position(|&c| c == ch))
+                            .and_then(|ch| visible_slots.iter().position(|(_, c)| *c == ch))
                             .unwrap_or(0);
                         let next_idx = (cur_idx + 1) % len;
-                        self.selected_channel = Some(self.app_cfg.channel_order[next_idx]);
+                        self.selected_channel = Some(visible_slots[next_idx].1);
                     }
                 }
             }
@@ -3470,40 +3649,158 @@ impl CameraViewerApp {
 
     fn render_grid_layout_menu_items(&mut self, ui: &mut Ui, in_history: bool) {
         let n = self.app_cfg.num_cameras.max(1);
+        let active_view_name = self.app_cfg.active_view.clone();
         let eff = self.app_cfg.effective_layout_mode();
-        let presets: [(&str, &str, bool, &str); 6] = [
-            ("auto", "Grid Auto (Smart)", true, ""),
-            ("2x2", "Grid 2x2", n <= 4, "max 4 cams"),
-            ("3x3", "Grid 3x3", n <= 9, "max 9 cams"),
-            ("3x4", "Grid 3x4", n <= 12, "max 12 cams"),
-            ("4x3", "Grid 4x3", n <= 12, "max 12 cams"),
-            ("2x6", "Grid 2x6 (Wide)", n <= 12, "max 12 cams"),
-        ];
-        for (mode_val, label, enabled, note) in presets {
-            let selected =
-                !in_history && eff == mode_val && self.fullscreen_channel.is_none();
-            if enabled {
-                if ui.selectable_label(selected, label).clicked() {
-                    if self.playback_mgr.is_active() {
-                        self.exit_playback_to_live();
+
+        let uniform_presets = ["auto", "2x2", "2x3", "3x3", "3x4", "4x3", "2x6", "4x4"];
+        let mixed_presets = ["1+5", "1+2+4", "1+7", "2+6", "1+8", "1+12"];
+
+        egui::ScrollArea::vertical()
+            .max_height(440.0)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("SAVED VIEWS")
+                        .size(10.0)
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+                let saved_views_snapshot = self.app_cfg.saved_views.clone();
+                if saved_views_snapshot.is_empty() {
+                    ui.label(
+                        RichText::new("No saved views yet")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                } else {
+                    for view in saved_views_snapshot {
+                        let is_active = !in_history
+                            && self.fullscreen_channel.is_none()
+                            && active_view_name
+                                .as_deref()
+                                .is_some_and(|a| a.eq_ignore_ascii_case(&view.name));
+                        ui.horizontal(|ui| {
+                            let label = format!("{} ({})", view.name, view.layout_mode);
+                            if ui.selectable_label(is_active, label).clicked() {
+                                if self.playback_mgr.is_active() {
+                                    self.exit_playback_to_live();
+                                }
+                                self.exit_fullscreen();
+                                self.app_cfg.active_view = Some(view.name.clone());
+                                self.app_cfg.layout_mode = view.layout_mode.clone();
+                                self.edit_app_cfg.active_view = self.app_cfg.active_view.clone();
+                                self.edit_app_cfg.layout_mode = self.app_cfg.layout_mode.clone();
+                                self.live_page = 0;
+                                let _ = self.app_cfg.save();
+                                self.sync_live_stream_visibility();
+                                ui.close_menu();
+                                ui.memory_mut(|mem| mem.close_popup());
+                            }
+                            if ui
+                                .small_button(RichText::new("x").color(TEXT_MUTED))
+                                .on_hover_text(format!("Delete view '{}'", view.name))
+                                .clicked()
+                            {
+                                self.app_cfg.delete_saved_view(&view.name);
+                                self.edit_app_cfg.saved_views = self.app_cfg.saved_views.clone();
+                                self.edit_app_cfg.active_view = self.app_cfg.active_view.clone();
+                                let _ = self.app_cfg.save();
+                                self.sync_live_stream_visibility();
+                            }
+                        });
                     }
-                    self.exit_fullscreen();
-                    self.app_cfg.layout_mode = mode_val.to_string();
-                    self.edit_app_cfg.layout_mode = mode_val.to_string();
-                    let _ = self.app_cfg.save();
+                }
+                if !in_history && ui.button("+ Save Current View...").clicked() {
+                    let spec = self.app_cfg.active_layout_spec();
+                    let default_name = if let Some(ref cur) = self.app_cfg.active_view {
+                        cur.clone()
+                    } else {
+                        format!("{} View", spec.short_label)
+                    };
+                    self.save_view_name_input = default_name;
+                    self.show_save_view_modal = true;
+                    self.save_view_just_opened = true;
                     ui.close_menu();
                     ui.memory_mut(|mem| mem.close_popup());
                 }
-            } else {
-                ui.add_enabled(
-                    false,
-                    egui::SelectableLabel::new(
-                        false,
-                        RichText::new(format!("{} ({})", label, note)).color(TEXT_MUTED),
-                    ),
+
+                ui.separator();
+                ui.label(
+                    RichText::new("UNIFORM GRIDS")
+                        .size(10.0)
+                        .strong()
+                        .color(TEXT_MUTED),
                 );
-            }
-        }
+                for mode_id in uniform_presets {
+                    let spec = layout_spec_for_mode(mode_id, n);
+                    let selected = !in_history
+                        && active_view_name.is_none()
+                        && eff == spec.id
+                        && self.fullscreen_channel.is_none();
+                    if ui.selectable_label(selected, spec.label).clicked() {
+                        if self.playback_mgr.is_active() {
+                            self.exit_playback_to_live();
+                        }
+                        self.exit_fullscreen();
+                        self.app_cfg.active_view = None;
+                        self.app_cfg.layout_mode = spec.id.to_string();
+                        self.edit_app_cfg.active_view = None;
+                        self.edit_app_cfg.layout_mode = spec.id.to_string();
+                        self.live_page = 0;
+                        let _ = self.app_cfg.save();
+                        self.sync_live_stream_visibility();
+                        ui.close_menu();
+                        ui.memory_mut(|mem| mem.close_popup());
+                    }
+                }
+
+                ui.separator();
+                ui.label(
+                    RichText::new("MIXED-SIZE LAYOUTS")
+                        .size(10.0)
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+                for mode_id in mixed_presets {
+                    let spec = layout_spec_for_mode(mode_id, n);
+                    let selected = !in_history
+                        && active_view_name.is_none()
+                        && eff == spec.id
+                        && self.fullscreen_channel.is_none();
+                    if ui.selectable_label(selected, spec.label).clicked() {
+                        if self.playback_mgr.is_active() {
+                            self.exit_playback_to_live();
+                        }
+                        self.exit_fullscreen();
+                        self.app_cfg.active_view = None;
+                        self.app_cfg.layout_mode = spec.id.to_string();
+                        self.edit_app_cfg.active_view = None;
+                        self.edit_app_cfg.layout_mode = spec.id.to_string();
+                        self.live_page = 0;
+                        let _ = self.app_cfg.save();
+                        self.sync_live_stream_visibility();
+                        ui.close_menu();
+                        ui.memory_mut(|mem| mem.close_popup());
+                    }
+                }
+
+                if !in_history {
+                    ui.separator();
+                    let arrange_label = if self.arrange_mode {
+                        "Exit Arrange Mode"
+                    } else {
+                        "Arrange Tiles (Drag & Drop)"
+                    };
+                    if ui.selectable_label(self.arrange_mode, arrange_label).clicked() {
+                        if self.fullscreen_channel.is_some() {
+                            self.exit_fullscreen();
+                        }
+                        self.arrange_mode = !self.arrange_mode;
+                        self.dragging_channel = None;
+                        ui.close_menu();
+                        ui.memory_mut(|mem| mem.close_popup());
+                    }
+                }
+            });
     }
 
     fn render_top_command_bar(&mut self, ui: &mut Ui) {
@@ -4186,15 +4483,18 @@ impl CameraViewerApp {
                             });
                         }
                     } else {
+                        let (spec, _, page, total_pages) = self.live_layout_pagination();
+                        let mode_display = if let Some(ref view) = self.app_cfg.active_saved_view() {
+                            if view.name.chars().count() > 14 {
+                                let short: String = view.name.chars().take(12).collect();
+                                format!("{}..", short)
+                            } else {
+                                view.name.clone()
+                            }
+                        } else {
+                            spec.short_label.to_string()
+                        };
                         draw_segmented_group(ui, false, |ui| {
-                            let mode_display = match self.app_cfg.effective_layout_mode() {
-                                "2x2" => "2x2",
-                                "3x3" => "3x3",
-                                "3x4" => "3x4",
-                                "4x3" => "4x3",
-                                "2x6" => "2x6",
-                                _ => "Auto",
-                            };
                             let grid_label = format!("Grid {} v", mode_display);
                             let popup_id = ui.make_persistent_id("obsidian_grid_layout_popup");
                             let grid_resp = draw_segment_item(
@@ -4213,12 +4513,12 @@ impl CameraViewerApp {
                                 &grid_resp,
                                 egui::PopupCloseBehavior::CloseOnClickOutside,
                                 |ui| {
-                                    ui.set_min_width(148.0);
+                                    ui.set_min_width(220.0);
                                     self.render_grid_layout_menu_items(ui, false);
                                 },
                             );
                             grid_resp.on_hover_text(
-                                "Select live grid layout (Auto, 2x2, 3x3, 3x4, 4x3, 2x6)",
+                                "Select grid layout, mixed-size preset, saved view, or Arrange Mode",
                             );
 
                             if draw_segment_item(
@@ -4252,6 +4552,55 @@ impl CameraViewerApp {
                                 }
                             }
                         });
+
+                        if self.fullscreen_channel.is_none() && total_pages > 1 {
+                            draw_segmented_group(ui, false, |ui| {
+                                if draw_segment_item(ui, "<", false, PillAccent::Ice)
+                                    .on_hover_text("Previous Camera Page (PageUp)")
+                                    .clicked()
+                                {
+                                    self.live_page = (page + total_pages - 1) % total_pages;
+                                    self.sync_live_stream_visibility();
+                                    let new_vis = self.visible_live_slots();
+                                    if self.selected_channel.is_none_or(|sel| {
+                                        !new_vis.iter().any(|(_, c)| *c == sel)
+                                    }) {
+                                        self.selected_channel = new_vis.first().map(|(_, c)| *c);
+                                    }
+                                }
+                                ui.label(
+                                    RichText::new(format!("{}/{}", page + 1, total_pages))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(TEXT_SECONDARY),
+                                );
+                                if draw_segment_item(ui, ">", false, PillAccent::Ice)
+                                    .on_hover_text("Next Camera Page (PageDown)")
+                                    .clicked()
+                                {
+                                    self.live_page = (page + 1) % total_pages;
+                                    self.sync_live_stream_visibility();
+                                    let new_vis = self.visible_live_slots();
+                                    if self.selected_channel.is_none_or(|sel| {
+                                        !new_vis.iter().any(|(_, c)| *c == sel)
+                                    }) {
+                                        self.selected_channel = new_vis.first().map(|(_, c)| *c);
+                                    }
+                                }
+                            });
+                        }
+
+                        if self.fullscreen_channel.is_none() && self.arrange_mode {
+                            draw_segmented_group(ui, true, |ui| {
+                                if draw_segment_item(ui, "Done Arranging", true, PillAccent::Amber)
+                                    .on_hover_text("Drag tiles to swap positions, or click to exit Arrange Mode (Esc)")
+                                    .clicked()
+                                {
+                                    self.arrange_mode = false;
+                                    self.dragging_channel = None;
+                                }
+                            });
+                        }
                     }
                 }
 
@@ -4474,13 +4823,14 @@ impl CameraViewerApp {
         };
 
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
-        let (pointer_pos, press_origin, primary_down, shift_held, secondary_clicked) =
+        let (pointer_pos, press_origin, primary_down, shift_held, alt_held, secondary_clicked) =
             ui.input(|i| {
                 (
                     i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
                     i.pointer.press_origin(),
                     i.pointer.primary_down(),
                     i.modifiers.shift,
+                    i.modifiers.alt,
                     i.pointer.button_clicked(PointerButton::Secondary),
                 )
             });
@@ -4494,6 +4844,7 @@ impl CameraViewerApp {
         let modal_open = self.show_settings
             || self.show_shortcuts_modal
             || self.rename_modal_channel.is_some()
+            || self.show_save_view_modal
             || self.timeline_ui.is_any_popup_open()
             || self.overlay_gesture_block
             || over_floating_bar;
@@ -4862,6 +5213,28 @@ impl CameraViewerApp {
 
             let mut toggle_fs = false;
             let mut select_tile = false;
+            let drag_reorder_active = !is_fullscreen
+                && !is_playback
+                && (self.arrange_mode || alt_held || self.dragging_channel.is_some());
+
+            if drag_reorder_active
+                && !modal_open
+                && !started_on_hud
+                && !started_on_radar
+                && !over_pip
+                && !over_auth_settings_btn
+            {
+                if response.drag_started_by(PointerButton::Primary) {
+                    self.dragging_channel = Some(channel);
+                    select_tile = true;
+                }
+                if self.dragging_channel == Some(channel) {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                } else if is_hovered && !over_any_micro_btn {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                }
+            }
+
             {
                 let vp = self
                     .tiles
@@ -4885,7 +5258,8 @@ impl CameraViewerApp {
 
                 let wants_marquee =
                     has_texture && (vp.zoom <= 1.01 || vp.box_zoom_armed || shift_held);
-                if !modal_open
+                if !drag_reorder_active
+                    && !modal_open
                     && !started_on_hud
                     && !started_on_radar
                     && !over_pip
@@ -4899,7 +5273,7 @@ impl CameraViewerApp {
                 }
 
                 if let Some((p0, _)) = vp.marquee_drag {
-                    if modal_open || secondary_clicked || !has_texture {
+                    if drag_reorder_active || modal_open || secondary_clicked || !has_texture {
                         vp.marquee_drag = None;
                         vp.box_zoom_armed = false;
                     } else if primary_down {
@@ -4920,7 +5294,8 @@ impl CameraViewerApp {
                             select_tile = true;
                         }
                     }
-                } else if has_texture
+                } else if !drag_reorder_active
+                    && has_texture
                     && !modal_open
                     && !started_on_hud
                     && !started_on_radar
@@ -4932,7 +5307,8 @@ impl CameraViewerApp {
                 {
                     vp.pan_by_pixels(response.drag_delta(), video_rect.size());
                     ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-                } else if is_hovered
+                } else if !drag_reorder_active
+                    && is_hovered
                     && !modal_open
                     && !over_any_micro_btn
                     && !over_pip
@@ -4956,7 +5332,8 @@ impl CameraViewerApp {
                     && !radar_interacted
                     && !started_on_radar
                 {
-                    if response.double_clicked()
+                    if !drag_reorder_active
+                        && response.double_clicked()
                         && self
                             .last_tile_hud_click_at
                             .is_none_or(|t| t.elapsed() > Duration::from_millis(400))
@@ -5941,11 +6318,18 @@ impl CameraViewerApp {
         let block_new_ctx_menu = self.show_settings
             || self.show_shortcuts_modal
             || self.rename_modal_channel.is_some()
+            || self.show_save_view_modal
             || self.timeline_ui.is_any_popup_open()
             || ui.ctx().memory(|m| m.any_popup_open())
             || over_floating_bar;
         if !block_new_ctx_menu || response.context_menu_opened() {
-            let all_channels = self.app_cfg.channel_order.clone();
+            let active_channels = self.app_cfg.active_channel_list();
+            let (spec, _, page, _) = self.live_layout_pagination();
+            let visible_slots = self.visible_live_slots();
+            let slot_global_idx = visible_slots
+                .iter()
+                .position(|(_, c)| *c == channel)
+                .map(|vis_idx| page * spec.slots.len().max(1) + vis_idx);
             let num_cams = self.app_cfg.num_cameras;
             let any_zoomed = self
                 .tiles
@@ -6215,9 +6599,56 @@ impl CameraViewerApp {
                 }
 
                 if !is_playback && num_cams >= 2 {
+                    if let Some(target_slot_idx) = slot_global_idx {
+                        ui.menu_button("Assign Camera to This Slot...", |ui| {
+                            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                                for candidate_ch in 1..=num_cams {
+                                    let is_current = candidate_ch == channel;
+                                    let is_visible =
+                                        visible_slots.iter().any(|(_, c)| *c == candidate_ch);
+                                    let suffix = if is_current {
+                                        " [Current]"
+                                    } else if !is_visible {
+                                        " (hidden)"
+                                    } else {
+                                        ""
+                                    };
+                                    let label = format!(
+                                        "Ch {:02} ({}){}",
+                                        candidate_ch,
+                                        self.app_cfg.camera_display_name(candidate_ch),
+                                        suffix
+                                    );
+                                    if ui
+                                        .add_enabled(!is_current, egui::Button::new(label))
+                                        .clicked()
+                                    {
+                                        ui.close_menu();
+                                        self.app_cfg
+                                            .assign_channel_to_slot(target_slot_idx, candidate_ch);
+                                        self.edit_app_cfg.channel_order =
+                                            self.app_cfg.channel_order.clone();
+                                        self.edit_app_cfg.saved_views =
+                                            self.app_cfg.saved_views.clone();
+                                        let _ = self.app_cfg.save();
+                                        self.sync_live_stream_visibility();
+                                        self.show_toast_kind(
+                                            ToastKind::Info,
+                                            format!(
+                                                "Assigned {} to slot #{}",
+                                                self.app_cfg.camera_display_name(candidate_ch),
+                                                target_slot_idx + 1
+                                            ),
+                                        );
+                                    }
+                                }
+                            });
+                        });
+                    }
+
                     ui.menu_button("Swap Tile Position With...", |ui| {
                         egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                            for other_ch in &all_channels {
+                            for other_ch in &active_channels {
                                 if *other_ch != channel {
                                     let label = format!(
                                         "Channel {:02} ({})",
@@ -6226,10 +6657,13 @@ impl CameraViewerApp {
                                     );
                                     if ui.button(label).clicked() {
                                         ui.close_menu();
-                                        self.app_cfg.swap_channels(channel, *other_ch);
+                                        self.app_cfg.swap_active_channels(channel, *other_ch);
                                         self.edit_app_cfg.channel_order =
                                             self.app_cfg.channel_order.clone();
+                                        self.edit_app_cfg.saved_views =
+                                            self.app_cfg.saved_views.clone();
                                         let _ = self.app_cfg.save();
+                                        self.sync_live_stream_visibility();
                                         self.show_toast_kind(
                                             ToastKind::Info,
                                             format!(
@@ -6241,7 +6675,9 @@ impl CameraViewerApp {
                                 }
                             }
                         });
-                        if all_channels.iter().copied().ne(1..=num_cams) {
+                        if self.app_cfg.active_view.is_none()
+                            && self.app_cfg.channel_order.iter().copied().ne(1..=num_cams)
+                        {
                             ui.separator();
                             if ui
                                 .button(format!("Reset Tile Order (1..{})", num_cams))
@@ -6252,6 +6688,7 @@ impl CameraViewerApp {
                                 self.edit_app_cfg.channel_order =
                                     self.app_cfg.channel_order.clone();
                                 let _ = self.app_cfg.save();
+                                self.sync_live_stream_visibility();
                                 self.show_toast_kind(
                                     ToastKind::Info,
                                     format!("Reset camera tile order (1..{})", num_cams),
@@ -6267,7 +6704,8 @@ impl CameraViewerApp {
     fn render_modal_backdrop_scrim(&self, ctx: &egui::Context) {
         if !(self.show_settings
             || self.show_shortcuts_modal
-            || self.rename_modal_channel.is_some())
+            || self.rename_modal_channel.is_some()
+            || self.show_save_view_modal)
         {
             return;
         }
@@ -7508,6 +7946,116 @@ impl CameraViewerApp {
             self.rename_just_opened = false;
         }
     }
+
+    fn render_save_view_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_save_view_modal {
+            return;
+        }
+        let mut open = true;
+        let mut submit_save = false;
+        let mut cancel_close = false;
+        let spec = self.app_cfg.active_layout_spec();
+        let visible_chs: Vec<usize> = self
+            .visible_live_slots()
+            .into_iter()
+            .map(|(_, ch)| ch)
+            .collect();
+
+        egui::Window::new("Save Camera View")
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(GRAPHITE_SURFACE)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                    ))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(egui::Margin::same(14.0)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Layout: {} ({} visible cameras)",
+                        spec.short_label,
+                        visible_chs.len()
+                    ))
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new("View Name:").size(12.0).color(TEXT_SECONDARY));
+                ui.add_space(2.0);
+                let mut te_out = egui::TextEdit::singleline(&mut self.save_view_name_input)
+                    .hint_text("e.g. Entrance Focus")
+                    .desired_width(280.0)
+                    .show(ui);
+
+                if self.save_view_just_opened {
+                    self.save_view_just_opened = false;
+                    te_out.response.request_focus();
+                    let char_len = self.save_view_name_input.chars().count();
+                    te_out
+                        .state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(char_len),
+                        )));
+                    te_out.state.store(ctx, te_out.response.id);
+                }
+
+                if ui.input(|i| i.key_pressed(Key::Enter)) {
+                    submit_save = true;
+                }
+
+                ui.add_space(8.0);
+                let can_save = !self.save_view_name_input.trim().is_empty();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            can_save,
+                            egui::Button::new(RichText::new("Save View").strong().color(TEXT_PRIMARY))
+                                .fill(status_ice_fill())
+                                .stroke(Stroke::new(1.0_f32, STATUS_ICE)),
+                        )
+                        .clicked()
+                    {
+                        submit_save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel_close = true;
+                    }
+                });
+            });
+
+        if submit_save && !self.save_view_name_input.trim().is_empty() {
+            let view_name = self.save_view_name_input.trim().to_string();
+            let channels = if visible_chs.is_empty() {
+                self.app_cfg.active_channel_list()
+            } else {
+                visible_chs
+            };
+            self.app_cfg
+                .upsert_saved_view(view_name.clone(), spec.id.to_string(), channels);
+            self.edit_app_cfg.saved_views = self.app_cfg.saved_views.clone();
+            self.edit_app_cfg.active_view = self.app_cfg.active_view.clone();
+            self.edit_app_cfg.layout_mode = self.app_cfg.layout_mode.clone();
+            self.live_page = 0;
+            let _ = self.app_cfg.save();
+            self.sync_live_stream_visibility();
+            self.show_save_view_modal = false;
+            self.save_view_just_opened = false;
+            self.show_toast_kind(ToastKind::Success, format!("Saved view '{}'", view_name));
+        } else if !open || cancel_close {
+            self.show_save_view_modal = false;
+            self.save_view_just_opened = false;
+        }
+    }
 }
 
 impl eframe::App for CameraViewerApp {
@@ -7561,6 +8109,7 @@ impl eframe::App for CameraViewerApp {
         let any_popup_or_modal = self.show_settings
             || self.show_shortcuts_modal
             || self.rename_modal_channel.is_some()
+            || self.show_save_view_modal
             || self.timeline_ui.is_any_popup_open()
             || ctx.memory(|m| m.any_popup_open())
             || ctx.is_context_menu_open();
@@ -7732,6 +8281,7 @@ impl eframe::App for CameraViewerApp {
         if self.show_settings
             || self.show_shortcuts_modal
             || self.rename_modal_channel.is_some()
+            || self.show_save_view_modal
             || self.timeline_ui.is_any_popup_open()
             || ctx.memory(|m| m.any_popup_open())
             || ctx.is_context_menu_open()
@@ -7780,26 +8330,146 @@ impl eframe::App for CameraViewerApp {
                 } else if let Some(fs_ch) = self.fullscreen_channel {
                     self.render_camera_tile(ui, fs_ch, avail, true, false);
                 } else {
-                    let (rows, cols) = self.app_cfg.grid_dimensions();
+                    let (spec, _, _, _) = self.live_layout_pagination();
+                    let visible_slots = self.visible_live_slots();
                     let gap = 5.0f32;
-                    let tile_w =
-                        ((avail.width() - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
-                            .max(40.0);
-                    let tile_h =
-                        ((avail.height() - gap * (rows.saturating_sub(1) as f32)) / rows as f32)
-                            .max(30.0);
+                    let mut rendered_slots: Vec<(usize, LayoutSlot, usize, Rect)> =
+                        Vec::with_capacity(visible_slots.len());
 
-                    let channels = self.app_cfg.channel_order.clone();
-                    for (idx, ch) in channels.into_iter().enumerate() {
-                        let r = idx / cols;
-                        let c = idx % cols;
-                        if r >= rows {
-                            break;
-                        }
-                        let x = avail.min.x + c as f32 * (tile_w + gap);
-                        let y = avail.min.y + r as f32 * (tile_h + gap);
-                        let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(tile_w, tile_h));
+                    for (slot_idx, (slot, ch)) in visible_slots.into_iter().enumerate() {
+                        let rect =
+                            compute_slot_rect(avail, spec.grid_cols, spec.grid_rows, gap, slot);
                         self.render_camera_tile(ui, ch, rect, false, false);
+                        rendered_slots.push((slot_idx, slot, ch, rect));
+                    }
+
+                    if self.arrange_mode || self.dragging_channel.is_some() {
+                        let pointer_pos = ui.ctx().pointer_latest_pos();
+                        let primary_down = ui.input(|i| i.pointer.primary_down());
+                        let painter = ui.painter();
+
+                        let hovered_target = pointer_pos.and_then(|pos| {
+                            rendered_slots
+                                .iter()
+                                .find(|(_, _, _, r)| r.contains(pos))
+                                .map(|(_, _, ch, r)| (*ch, *r))
+                        });
+
+                        if self.arrange_mode {
+                            for (slot_idx, slot, ch, rect) in &rendered_slots {
+                                let is_dragged = self.dragging_channel == Some(*ch);
+                                let stroke_col = if is_dragged {
+                                    STATUS_AMBER
+                                } else {
+                                    STATUS_ICE.gamma_multiply(0.55)
+                                };
+                                painter.rect_stroke(
+                                    rect.shrink(1.0),
+                                    Rounding::same(6.0),
+                                    Stroke::new(1.5_f32, stroke_col),
+                                );
+                                let badge_txt = if slot.is_hero() {
+                                    format!("#{} HERO • Drag", slot_idx + 1)
+                                } else {
+                                    format!("#{} • Drag", slot_idx + 1)
+                                };
+                                let badge_pos = Pos2::new(rect.min.x + 8.0, rect.min.y + 8.0);
+                                let badge_gal = painter.layout_no_wrap(
+                                    badge_txt,
+                                    FontId::new(10.5, FontFamily::Proportional),
+                                    TEXT_PRIMARY,
+                                );
+                                let badge_rect = Rect::from_min_size(
+                                    badge_pos,
+                                    badge_gal.size() + Vec2::new(10.0, 4.0),
+                                );
+                                painter.rect_filled(
+                                    badge_rect,
+                                    Rounding::same(4.0),
+                                    Color32::from_rgba_unmultiplied(15, 23, 42, 220),
+                                );
+                                painter.rect_stroke(
+                                    badge_rect,
+                                    Rounding::same(4.0),
+                                    Stroke::new(1.0_f32, STATUS_ICE.gamma_multiply(0.7)),
+                                );
+                                painter.galley(
+                                    badge_pos + Vec2::new(5.0, 2.0),
+                                    badge_gal,
+                                    TEXT_PRIMARY,
+                                );
+                            }
+                        }
+
+                        if let Some(drag_ch) = self.dragging_channel {
+                            if let Some((target_ch, target_rect)) = hovered_target {
+                                if target_ch != drag_ch {
+                                    painter.rect_filled(
+                                        target_rect,
+                                        Rounding::same(6.0),
+                                        Color32::from_rgba_unmultiplied(56, 189, 248, 36),
+                                    );
+                                    painter.rect_stroke(
+                                        target_rect.shrink(1.5),
+                                        Rounding::same(6.0),
+                                        Stroke::new(2.5_f32, STATUS_ICE),
+                                    );
+                                }
+                            }
+                            if let Some(pos) = pointer_pos {
+                                let ghost_txt = format!(
+                                    "Moving {}",
+                                    self.app_cfg.camera_display_name(drag_ch)
+                                );
+                                let g_gal = painter.layout_no_wrap(
+                                    ghost_txt,
+                                    FontId::new(11.5, FontFamily::Proportional),
+                                    TEXT_PRIMARY,
+                                );
+                                let g_pos = pos + Vec2::new(12.0, 12.0);
+                                let g_rect = Rect::from_min_size(
+                                    g_pos,
+                                    g_gal.size() + Vec2::new(14.0, 8.0),
+                                );
+                                painter.rect_filled(
+                                    g_rect,
+                                    Rounding::same(6.0),
+                                    Color32::from_rgba_unmultiplied(17, 17, 20, 235),
+                                );
+                                painter.rect_stroke(
+                                    g_rect,
+                                    Rounding::same(6.0),
+                                    Stroke::new(1.2_f32, STATUS_AMBER),
+                                );
+                                painter.galley(
+                                    g_pos + Vec2::new(7.0, 4.0),
+                                    g_gal,
+                                    TEXT_PRIMARY,
+                                );
+                            }
+                            if !primary_down {
+                                self.dragging_channel = None;
+                                if let Some((target_ch, _)) = hovered_target {
+                                    if target_ch != drag_ch {
+                                        self.app_cfg.swap_active_channels(drag_ch, target_ch);
+                                        self.edit_app_cfg.channel_order =
+                                            self.app_cfg.channel_order.clone();
+                                        self.edit_app_cfg.saved_views =
+                                            self.app_cfg.saved_views.clone();
+                                        let _ = self.app_cfg.save();
+                                        self.sync_live_stream_visibility();
+                                        self.show_toast_kind(
+                                            ToastKind::Info,
+                                            format!(
+                                                "Swapped {} and {}",
+                                                self.app_cfg.camera_display_name(drag_ch),
+                                                self.app_cfg.camera_display_name(target_ch),
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -7808,6 +8478,7 @@ impl eframe::App for CameraViewerApp {
         self.render_settings_modal(ctx);
         self.render_shortcuts_modal(ctx);
         self.render_rename_modal(ctx);
+        self.render_save_view_modal(ctx);
         self.render_toast_stack(ctx, show_pb_dock);
 
         let now = Instant::now();
@@ -8950,5 +9621,36 @@ mod tests {
         let zero_span = Rect::from_min_size(Pos2::new(0.5, 0.5), Vec2::new(0.0, 0.0));
         let res_z = apply_cover_crop_uv(zero_span, 32.0 / 9.0, 16.0 / 9.0);
         assert!(res_z.width().is_finite() && res_z.height().is_finite());
+    }
+
+    #[test]
+    fn test_move_spatial_selection_asymmetric_layouts() {
+        // 1+7 layout: slot 0 is 3x3 hero (ch 1), slots 1..=3 are right col (ch 2,3,4), slots 4..=7 are bottom row (ch 5,6,7,8)
+        let spec_1_7 = layout_spec_for_mode("1+7", 12);
+        let slots_1_7: Vec<(LayoutSlot, usize)> = spec_1_7
+            .slots
+            .iter()
+            .copied()
+            .zip(1..=8)
+            .collect();
+        assert_eq!(move_spatial_selection(&slots_1_7, Some(1), 0, 1), Some(3));
+        assert_eq!(move_spatial_selection(&slots_1_7, Some(1), 1, 0), Some(6));
+        assert_eq!(move_spatial_selection(&slots_1_7, Some(2), 1, 0), Some(3));
+        assert_eq!(move_spatial_selection(&slots_1_7, Some(4), 1, 0), Some(8));
+        assert_eq!(move_spatial_selection(&slots_1_7, Some(8), 0, 1), Some(5));
+        assert_eq!(move_spatial_selection(&slots_1_7, Some(5), 0, -1), Some(8));
+
+        // 1+2+4 layout: hero ch 1 (0,0,2,2), med ch 2 (2,0,2,1), med ch 3 (2,1,2,1), bottom row ch 4,5,6,7
+        let spec_1_2_4 = layout_spec_for_mode("1+2+4", 12);
+        let slots_1_2_4: Vec<(LayoutSlot, usize)> = spec_1_2_4
+            .slots
+            .iter()
+            .copied()
+            .zip(1..=7)
+            .collect();
+        assert_eq!(move_spatial_selection(&slots_1_2_4, Some(1), 0, 1), Some(2));
+        assert_eq!(move_spatial_selection(&slots_1_2_4, Some(2), 1, 0), Some(3));
+        assert_eq!(move_spatial_selection(&slots_1_2_4, Some(3), 1, 0), Some(6));
+        assert_eq!(move_spatial_selection(&slots_1_2_4, Some(4), -1, 0), Some(1));
     }
 }
