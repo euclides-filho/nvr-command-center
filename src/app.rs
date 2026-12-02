@@ -1,8 +1,10 @@
 use crate::auth_gateway::{AuthCircuitBreaker, AuthGateway};
 use crate::config::{
-    create_private_file_exclusive, ensure_private_dir, expand_tilde, layout_spec_for_mode,
-    reject_any_symlink_component, resolve_trusted_binary, save_env_config, AppConfig, LayoutSlot,
-    LayoutSpec, NvrEnvConfig,
+    create_private_file_exclusive, custom_layout_mode_id, custom_layout_name_from_mode,
+    ensure_private_dir, expand_tilde, layout_spec_for_mode, merge_slots_in_rect,
+    reject_any_symlink_component, resize_custom_grid, resolve_trusted_binary, save_env_config,
+    split_slot_to_unit_cells, uniform_slots, validate_custom_layout, AppConfig, CustomLayout,
+    LayoutSlot, LayoutSpec, NvrEnvConfig, CUSTOM_GRID_MAX_DIM, CUSTOM_GRID_MIN_DIM,
 };
 use crate::nvr_api::{epoch_ms_to_local_naive, local_naive_to_epoch_ms, NvrHttpClient};
 use crate::p2p::{is_lan_reachable, P2PTunnelManager};
@@ -969,6 +971,17 @@ pub struct CameraViewerApp {
     show_save_view_modal: bool,
     save_view_name_input: String,
     save_view_just_opened: bool,
+    show_layout_editor_modal: bool,
+    layout_editor_just_opened: bool,
+    layout_editor_name: String,
+    layout_editor_original_name: Option<String>,
+    layout_editor_cols: usize,
+    layout_editor_rows: usize,
+    layout_editor_slots: Vec<LayoutSlot>,
+    layout_editor_drag_start: Option<(usize, usize)>,
+    layout_editor_drag_current: Option<(usize, usize)>,
+    layout_editor_selected_slot: Option<usize>,
+    layout_editor_error: Option<String>,
 
     toasts: VecDeque<ToastItem>,
     next_toast_id: u64,
@@ -1134,6 +1147,17 @@ impl CameraViewerApp {
             show_save_view_modal: false,
             save_view_name_input: String::new(),
             save_view_just_opened: false,
+            show_layout_editor_modal: false,
+            layout_editor_just_opened: false,
+            layout_editor_name: String::new(),
+            layout_editor_original_name: None,
+            layout_editor_cols: 4,
+            layout_editor_rows: 3,
+            layout_editor_slots: Vec::new(),
+            layout_editor_drag_start: None,
+            layout_editor_drag_current: None,
+            layout_editor_selected_slot: None,
+            layout_editor_error: None,
             toasts,
             next_toast_id,
             shutter_flash_until: BTreeMap::new(),
@@ -2424,6 +2448,7 @@ impl CameraViewerApp {
         next_app_cfg.num_cameras = self.edit_env_cfg.num_cameras;
         next_app_cfg.layout_mode = self.app_cfg.layout_mode.clone();
         next_app_cfg.channel_order = self.app_cfg.channel_order.clone();
+        next_app_cfg.custom_layouts = self.app_cfg.custom_layouts.clone();
         next_app_cfg.saved_views = self.app_cfg.saved_views.clone();
         next_app_cfg.active_view = self.app_cfg.active_view.clone();
         next_app_cfg.normalize_channels();
@@ -2799,7 +2824,8 @@ impl CameraViewerApp {
         let modal_blocking = self.show_settings
             || self.show_shortcuts_modal
             || self.rename_modal_channel.is_some()
-            || self.show_save_view_modal;
+            || self.show_save_view_modal
+            || self.show_layout_editor_modal;
         if (self.zen_mode || self.os_fullscreen) && modal_blocking {
             return false;
         }
@@ -2825,7 +2851,8 @@ impl CameraViewerApp {
         let modal_blocking = self.show_settings
             || self.show_shortcuts_modal
             || self.rename_modal_channel.is_some()
-            || self.show_save_view_modal;
+            || self.show_save_view_modal
+            || self.show_layout_editor_modal;
         if (self.zen_mode || self.os_fullscreen) && modal_blocking {
             return false;
         }
@@ -2895,6 +2922,11 @@ impl CameraViewerApp {
             } else if self.show_save_view_modal {
                 self.show_save_view_modal = false;
                 self.save_view_just_opened = false;
+            } else if self.show_layout_editor_modal {
+                self.show_layout_editor_modal = false;
+                self.layout_editor_just_opened = false;
+                self.layout_editor_drag_start = None;
+                self.layout_editor_drag_current = None;
             } else if self.show_settings {
                 let had_dirty = self.edit_env_cfg != self.env_cfg
                     || !app_configs_equal_editable(&self.edit_app_cfg, &self.app_cfg);
@@ -2988,6 +3020,7 @@ impl CameraViewerApp {
         if self.show_settings
             || self.rename_modal_channel.is_some()
             || self.show_save_view_modal
+            || self.show_layout_editor_modal
             || self.timeline_ui.is_any_popup_open()
             || ctx.memory(|m| m.any_popup_open())
             || ctx.is_context_menu_open()
@@ -3679,7 +3712,9 @@ impl CameraViewerApp {
                                 .as_deref()
                                 .is_some_and(|a| a.eq_ignore_ascii_case(&view.name));
                         ui.horizontal(|ui| {
-                            let label = format!("{} ({})", view.name, view.layout_mode);
+                            let layout_display = custom_layout_name_from_mode(&view.layout_mode)
+                                .unwrap_or(view.layout_mode.as_str());
+                            let label = format!("{} ({})", view.name, layout_display);
                             if ui.selectable_label(is_active, label).clicked() {
                                 if self.playback_mgr.is_active() {
                                     self.exit_playback_to_live();
@@ -3725,6 +3760,84 @@ impl CameraViewerApp {
 
                 ui.separator();
                 ui.label(
+                    RichText::new("CUSTOM LAYOUTS")
+                        .size(10.0)
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+                let custom_layouts_snapshot = self.app_cfg.custom_layouts.clone();
+                if custom_layouts_snapshot.is_empty() {
+                    ui.label(
+                        RichText::new("No custom layouts yet")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                } else {
+                    for cl in custom_layouts_snapshot {
+                        let mode_id = custom_layout_mode_id(&cl.name);
+                        let is_active = !in_history
+                            && self.fullscreen_channel.is_none()
+                            && active_view_name.is_none()
+                            && eff == mode_id;
+                        let label = format!(
+                            "{} ({}x{}, {} cams)",
+                            cl.name,
+                            cl.grid_cols,
+                            cl.grid_rows,
+                            cl.slots.len()
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(is_active, label).clicked() {
+                                if self.playback_mgr.is_active() {
+                                    self.exit_playback_to_live();
+                                }
+                                self.exit_fullscreen();
+                                self.app_cfg.active_view = None;
+                                self.app_cfg.layout_mode = mode_id.clone();
+                                self.edit_app_cfg.active_view = None;
+                                self.edit_app_cfg.layout_mode = mode_id.clone();
+                                self.live_page = 0;
+                                let _ = self.app_cfg.save();
+                                self.sync_live_stream_visibility();
+                                ui.close_menu();
+                                ui.memory_mut(|mem| mem.close_popup());
+                            }
+                            if !in_history
+                                && ui
+                                    .small_button("Edit")
+                                    .on_hover_text(format!("Edit custom layout '{}'", cl.name))
+                                    .clicked()
+                            {
+                                self.open_layout_editor(Some(&cl));
+                                ui.close_menu();
+                                ui.memory_mut(|mem| mem.close_popup());
+                            }
+                            if ui
+                                .small_button(RichText::new("x").color(TEXT_MUTED))
+                                .on_hover_text(format!("Delete custom layout '{}'", cl.name))
+                                .clicked()
+                            {
+                                self.app_cfg.delete_custom_layout(&cl.name);
+                                self.edit_app_cfg.custom_layouts =
+                                    self.app_cfg.custom_layouts.clone();
+                                self.edit_app_cfg.saved_views = self.app_cfg.saved_views.clone();
+                                self.edit_app_cfg.active_view = self.app_cfg.active_view.clone();
+                                self.edit_app_cfg.layout_mode = self.app_cfg.layout_mode.clone();
+                                self.live_page = 0;
+                                let _ = self.app_cfg.save();
+                                self.sync_live_stream_visibility();
+                            }
+                        });
+                    }
+                }
+                if !in_history && ui.button("+ New Custom Layout...").clicked() {
+                    self.open_layout_editor(None);
+                    ui.close_menu();
+                    ui.memory_mut(|mem| mem.close_popup());
+                }
+
+                ui.separator();
+                ui.label(
                     RichText::new("UNIFORM GRIDS")
                         .size(10.0)
                         .strong()
@@ -3736,15 +3849,15 @@ impl CameraViewerApp {
                         && active_view_name.is_none()
                         && eff == spec.id
                         && self.fullscreen_channel.is_none();
-                    if ui.selectable_label(selected, spec.label).clicked() {
+                    if ui.selectable_label(selected, &spec.label).clicked() {
                         if self.playback_mgr.is_active() {
                             self.exit_playback_to_live();
                         }
                         self.exit_fullscreen();
                         self.app_cfg.active_view = None;
-                        self.app_cfg.layout_mode = spec.id.to_string();
+                        self.app_cfg.layout_mode = spec.id.clone();
                         self.edit_app_cfg.active_view = None;
-                        self.edit_app_cfg.layout_mode = spec.id.to_string();
+                        self.edit_app_cfg.layout_mode = spec.id.clone();
                         self.live_page = 0;
                         let _ = self.app_cfg.save();
                         self.sync_live_stream_visibility();
@@ -3766,15 +3879,15 @@ impl CameraViewerApp {
                         && active_view_name.is_none()
                         && eff == spec.id
                         && self.fullscreen_channel.is_none();
-                    if ui.selectable_label(selected, spec.label).clicked() {
+                    if ui.selectable_label(selected, &spec.label).clicked() {
                         if self.playback_mgr.is_active() {
                             self.exit_playback_to_live();
                         }
                         self.exit_fullscreen();
                         self.app_cfg.active_view = None;
-                        self.app_cfg.layout_mode = spec.id.to_string();
+                        self.app_cfg.layout_mode = spec.id.clone();
                         self.edit_app_cfg.active_view = None;
-                        self.edit_app_cfg.layout_mode = spec.id.to_string();
+                        self.edit_app_cfg.layout_mode = spec.id.clone();
                         self.live_page = 0;
                         let _ = self.app_cfg.save();
                         self.sync_live_stream_visibility();
@@ -4491,8 +4604,11 @@ impl CameraViewerApp {
                             } else {
                                 view.name.clone()
                             }
+                        } else if spec.short_label.chars().count() > 14 {
+                            let short: String = spec.short_label.chars().take(12).collect();
+                            format!("{}..", short)
                         } else {
-                            spec.short_label.to_string()
+                            spec.short_label.clone()
                         };
                         draw_segmented_group(ui, false, |ui| {
                             let grid_label = format!("Grid {} v", mode_display);
@@ -4845,6 +4961,7 @@ impl CameraViewerApp {
             || self.show_shortcuts_modal
             || self.rename_modal_channel.is_some()
             || self.show_save_view_modal
+            || self.show_layout_editor_modal
             || self.timeline_ui.is_any_popup_open()
             || self.overlay_gesture_block
             || over_floating_bar;
@@ -6319,6 +6436,7 @@ impl CameraViewerApp {
             || self.show_shortcuts_modal
             || self.rename_modal_channel.is_some()
             || self.show_save_view_modal
+            || self.show_layout_editor_modal
             || self.timeline_ui.is_any_popup_open()
             || ui.ctx().memory(|m| m.any_popup_open())
             || over_floating_bar;
@@ -6705,7 +6823,8 @@ impl CameraViewerApp {
         if !(self.show_settings
             || self.show_shortcuts_modal
             || self.rename_modal_channel.is_some()
-            || self.show_save_view_modal)
+            || self.show_save_view_modal
+            || self.show_layout_editor_modal)
         {
             return;
         }
@@ -8041,7 +8160,7 @@ impl CameraViewerApp {
                 visible_chs
             };
             self.app_cfg
-                .upsert_saved_view(view_name.clone(), spec.id.to_string(), channels);
+                .upsert_saved_view(view_name.clone(), spec.id.clone(), channels);
             self.edit_app_cfg.saved_views = self.app_cfg.saved_views.clone();
             self.edit_app_cfg.active_view = self.app_cfg.active_view.clone();
             self.edit_app_cfg.layout_mode = self.app_cfg.layout_mode.clone();
@@ -8054,6 +8173,591 @@ impl CameraViewerApp {
         } else if !open || cancel_close {
             self.show_save_view_modal = false;
             self.save_view_just_opened = false;
+        }
+    }
+
+    fn open_layout_editor(&mut self, existing: Option<&CustomLayout>) {
+        if let Some(cl) = existing {
+            self.layout_editor_name = cl.name.clone();
+            self.layout_editor_original_name = Some(cl.name.clone());
+            self.layout_editor_cols = cl
+                .grid_cols
+                .clamp(CUSTOM_GRID_MIN_DIM, CUSTOM_GRID_MAX_DIM);
+            self.layout_editor_rows = cl
+                .grid_rows
+                .clamp(CUSTOM_GRID_MIN_DIM, CUSTOM_GRID_MAX_DIM);
+            self.layout_editor_slots = resize_custom_grid(
+                &cl.slots,
+                self.layout_editor_cols,
+                self.layout_editor_rows,
+            );
+        } else {
+            let spec = self.app_cfg.active_layout_spec();
+            let cols = spec
+                .grid_cols
+                .clamp(CUSTOM_GRID_MIN_DIM, CUSTOM_GRID_MAX_DIM);
+            let rows = spec
+                .grid_rows
+                .clamp(CUSTOM_GRID_MIN_DIM, CUSTOM_GRID_MAX_DIM);
+            self.layout_editor_cols = cols;
+            self.layout_editor_rows = rows;
+            self.layout_editor_slots = resize_custom_grid(&spec.slots, cols, rows);
+
+            let mut default_name = "Custom Layout".to_string();
+            if self
+                .app_cfg
+                .custom_layouts
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&default_name))
+            {
+                for idx in 2..=99 {
+                    let candidate = format!("Custom Layout {}", idx);
+                    if !self
+                        .app_cfg
+                        .custom_layouts
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(&candidate))
+                    {
+                        default_name = candidate;
+                        break;
+                    }
+                }
+            }
+            self.layout_editor_name = default_name;
+            self.layout_editor_original_name = None;
+        }
+        self.layout_editor_drag_start = None;
+        self.layout_editor_drag_current = None;
+        self.layout_editor_selected_slot = None;
+        self.layout_editor_error = None;
+        self.show_layout_editor_modal = true;
+        self.layout_editor_just_opened = true;
+    }
+
+    fn render_layout_editor_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_layout_editor_modal {
+            return;
+        }
+        let mut open = true;
+        let mut submit_save = false;
+        let mut cancel_close = false;
+
+        let cols = self
+            .layout_editor_cols
+            .clamp(CUSTOM_GRID_MIN_DIM, CUSTOM_GRID_MAX_DIM);
+        let rows = self
+            .layout_editor_rows
+            .clamp(CUSTOM_GRID_MIN_DIM, CUSTOM_GRID_MAX_DIM);
+        self.layout_editor_cols = cols;
+        self.layout_editor_rows = rows;
+
+        egui::Window::new("Custom Layout Editor")
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(GRAPHITE_SURFACE)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                    ))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(egui::Margin::same(14.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Template Name:").size(12.0).color(TEXT_SECONDARY));
+                    let mut te_out = egui::TextEdit::singleline(&mut self.layout_editor_name)
+                        .hint_text("e.g. Gate Overview")
+                        .desired_width(240.0)
+                        .show(ui);
+
+                    if self.layout_editor_just_opened {
+                        self.layout_editor_just_opened = false;
+                        te_out.response.request_focus();
+                        let char_len = self.layout_editor_name.chars().count();
+                        te_out
+                            .state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(char_len),
+                            )));
+                        te_out.state.store(ctx, te_out.response.id);
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Cols:").size(12.0).color(TEXT_SECONDARY));
+                    if ui
+                        .add_enabled(cols > CUSTOM_GRID_MIN_DIM, egui::Button::new("-"))
+                        .clicked()
+                    {
+                        self.layout_editor_cols = cols - 1;
+                        self.layout_editor_slots = resize_custom_grid(
+                            &self.layout_editor_slots,
+                            self.layout_editor_cols,
+                            self.layout_editor_rows,
+                        );
+                        self.layout_editor_drag_start = None;
+                        self.layout_editor_drag_current = None;
+                        self.layout_editor_selected_slot = None;
+                        self.layout_editor_error = None;
+                    }
+                    ui.label(
+                        RichText::new(format!("{}", self.layout_editor_cols))
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    if ui
+                        .add_enabled(cols < CUSTOM_GRID_MAX_DIM, egui::Button::new("+"))
+                        .clicked()
+                    {
+                        self.layout_editor_cols = cols + 1;
+                        self.layout_editor_slots = resize_custom_grid(
+                            &self.layout_editor_slots,
+                            self.layout_editor_cols,
+                            self.layout_editor_rows,
+                        );
+                        self.layout_editor_drag_start = None;
+                        self.layout_editor_drag_current = None;
+                        self.layout_editor_selected_slot = None;
+                        self.layout_editor_error = None;
+                    }
+
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Rows:").size(12.0).color(TEXT_SECONDARY));
+                    if ui
+                        .add_enabled(rows > CUSTOM_GRID_MIN_DIM, egui::Button::new("-"))
+                        .clicked()
+                    {
+                        self.layout_editor_rows = rows - 1;
+                        self.layout_editor_slots = resize_custom_grid(
+                            &self.layout_editor_slots,
+                            self.layout_editor_cols,
+                            self.layout_editor_rows,
+                        );
+                        self.layout_editor_drag_start = None;
+                        self.layout_editor_drag_current = None;
+                        self.layout_editor_selected_slot = None;
+                        self.layout_editor_error = None;
+                    }
+                    ui.label(
+                        RichText::new(format!("{}", self.layout_editor_rows))
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    if ui
+                        .add_enabled(rows < CUSTOM_GRID_MAX_DIM, egui::Button::new("+"))
+                        .clicked()
+                    {
+                        self.layout_editor_rows = rows + 1;
+                        self.layout_editor_slots = resize_custom_grid(
+                            &self.layout_editor_slots,
+                            self.layout_editor_cols,
+                            self.layout_editor_rows,
+                        );
+                        self.layout_editor_drag_start = None;
+                        self.layout_editor_drag_current = None;
+                        self.layout_editor_selected_slot = None;
+                        self.layout_editor_error = None;
+                    }
+
+                    ui.add_space(12.0);
+                    if ui.button("Reset Grid").clicked() {
+                        self.layout_editor_slots =
+                            uniform_slots(self.layout_editor_cols, self.layout_editor_rows);
+                        self.layout_editor_drag_start = None;
+                        self.layout_editor_drag_current = None;
+                        self.layout_editor_selected_slot = None;
+                        self.layout_editor_error = None;
+                    }
+
+                    let selected_is_hero = self
+                        .layout_editor_selected_slot
+                        .and_then(|idx| self.layout_editor_slots.get(idx))
+                        .is_some_and(|s| s.is_hero());
+                    if ui
+                        .add_enabled(selected_is_hero, egui::Button::new("Split Selected"))
+                        .clicked()
+                    {
+                        if let Some(idx) = self.layout_editor_selected_slot {
+                            match split_slot_to_unit_cells(&self.layout_editor_slots, idx) {
+                                Ok(next) => {
+                                    self.layout_editor_slots = next;
+                                    self.layout_editor_selected_slot = None;
+                                    self.layout_editor_error = None;
+                                }
+                                Err(msg) => {
+                                    self.layout_editor_error = Some(msg.to_string());
+                                }
+                            }
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Drag across cells to merge. Double-click or right-click a merged tile to split.",
+                    )
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+
+                let cur_cols = self.layout_editor_cols;
+                let cur_rows = self.layout_editor_rows;
+                let canvas_size = Vec2::new(440.0, 260.0);
+                let (canvas_rect, response) =
+                    ui.allocate_exact_size(canvas_size, Sense::click_and_drag());
+
+                let cell_from_pos = |pos: Pos2| -> (usize, usize) {
+                    let nx = ((pos.x - canvas_rect.min.x) / canvas_rect.width().max(1.0))
+                        .clamp(0.0, 0.999999);
+                    let ny = ((pos.y - canvas_rect.min.y) / canvas_rect.height().max(1.0))
+                        .clamp(0.0, 0.999999);
+                    let c = (nx * cur_cols as f32) as usize;
+                    let r = (ny * cur_rows as f32) as usize;
+                    (
+                        c.min(cur_cols.saturating_sub(1)),
+                        r.min(cur_rows.saturating_sub(1)),
+                    )
+                };
+
+                let find_slot_at = |slots: &[LayoutSlot], cell: (usize, usize)| -> Option<usize> {
+                    slots.iter().position(|s| {
+                        cell.0 >= s.col
+                            && cell.0 < s.col + s.col_span
+                            && cell.1 >= s.row
+                            && cell.1 < s.row + s.row_span
+                    })
+                };
+
+                if response.drag_started_by(PointerButton::Primary) {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        let cell = cell_from_pos(pos);
+                        self.layout_editor_drag_start = Some(cell);
+                        self.layout_editor_drag_current = Some(cell);
+                        self.layout_editor_error = None;
+                    }
+                }
+                if response.dragged_by(PointerButton::Primary) {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        self.layout_editor_drag_current = Some(cell_from_pos(pos));
+                    }
+                }
+                if response.drag_stopped_by(PointerButton::Primary) {
+                    if let (Some((c0, r0)), Some((c1, r1))) = (
+                        self.layout_editor_drag_start.take(),
+                        self.layout_editor_drag_current.take(),
+                    ) {
+                        let min_c = c0.min(c1);
+                        let min_r = r0.min(r1);
+                        let max_c = c0.max(c1);
+                        let max_r = r0.max(r1);
+                        if min_c != max_c || min_r != max_r {
+                            match merge_slots_in_rect(
+                                cur_cols,
+                                cur_rows,
+                                &self.layout_editor_slots,
+                                min_c,
+                                min_r,
+                                max_c,
+                                max_r,
+                            ) {
+                                Ok(merged) => {
+                                    self.layout_editor_slots = merged;
+                                    self.layout_editor_selected_slot = None;
+                                    self.layout_editor_error = None;
+                                }
+                                Err(msg) => {
+                                    self.layout_editor_error = Some(msg.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if response.double_clicked_by(PointerButton::Primary)
+                    || response.secondary_clicked()
+                {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        let cell = cell_from_pos(pos);
+                        if let Some(idx) = find_slot_at(&self.layout_editor_slots, cell) {
+                            if self.layout_editor_slots[idx].is_hero() {
+                                match split_slot_to_unit_cells(&self.layout_editor_slots, idx) {
+                                    Ok(split) => {
+                                        self.layout_editor_slots = split;
+                                        self.layout_editor_selected_slot = None;
+                                        self.layout_editor_error = None;
+                                    }
+                                    Err(msg) => {
+                                        self.layout_editor_error = Some(msg.to_string());
+                                    }
+                                }
+                            } else if response.secondary_clicked() {
+                                self.layout_editor_selected_slot = Some(idx);
+                            }
+                        }
+                    }
+                } else if response.clicked_by(PointerButton::Primary) {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        let cell = cell_from_pos(pos);
+                        self.layout_editor_selected_slot =
+                            find_slot_at(&self.layout_editor_slots, cell);
+                        self.layout_editor_error = None;
+                    }
+                }
+
+                let painter = ui.painter_at(canvas_rect);
+                painter.rect_filled(canvas_rect, Rounding::same(6.0), OBSIDIAN_BG);
+                painter.rect_stroke(
+                    canvas_rect,
+                    Rounding::same(6.0),
+                    Stroke::new(1.0_f32, hairline_stroke()),
+                );
+
+                let cell_w = canvas_rect.width() / cur_cols as f32;
+                let cell_h = canvas_rect.height() / cur_rows as f32;
+                let grid_line_stroke =
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 12));
+                for c in 1..cur_cols {
+                    let x = canvas_rect.min.x + c as f32 * cell_w;
+                    painter.line_segment(
+                        [
+                            Pos2::new(x, canvas_rect.min.y),
+                            Pos2::new(x, canvas_rect.max.y),
+                        ],
+                        grid_line_stroke,
+                    );
+                }
+                for r in 1..cur_rows {
+                    let y = canvas_rect.min.y + r as f32 * cell_h;
+                    painter.line_segment(
+                        [
+                            Pos2::new(canvas_rect.min.x, y),
+                            Pos2::new(canvas_rect.max.x, y),
+                        ],
+                        grid_line_stroke,
+                    );
+                }
+
+                for (idx, slot) in self.layout_editor_slots.iter().enumerate() {
+                    let slot_rect = Rect::from_min_max(
+                        Pos2::new(
+                            canvas_rect.min.x + slot.col as f32 * cell_w,
+                            canvas_rect.min.y + slot.row as f32 * cell_h,
+                        ),
+                        Pos2::new(
+                            canvas_rect.min.x + (slot.col + slot.col_span) as f32 * cell_w,
+                            canvas_rect.min.y + (slot.row + slot.row_span) as f32 * cell_h,
+                        ),
+                    )
+                    .shrink(3.0);
+
+                    let is_selected = self.layout_editor_selected_slot == Some(idx);
+                    let fill = if slot.is_hero() {
+                        Color32::from_rgba_unmultiplied(56, 189, 248, 36)
+                    } else {
+                        ZINC_ELEVATED
+                    };
+                    let stroke = if is_selected {
+                        Stroke::new(2.0_f32, STATUS_ICE)
+                    } else if slot.is_hero() {
+                        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(56, 189, 248, 160))
+                    } else {
+                        Stroke::new(1.0_f32, hairline_stroke())
+                    };
+                    painter.rect_filled(slot_rect, Rounding::same(4.0), fill);
+                    painter.rect_stroke(slot_rect, Rounding::same(4.0), stroke);
+
+                    let label = if slot.is_hero() {
+                        format!("#{}\n{}x{}", idx + 1, slot.col_span, slot.row_span)
+                    } else {
+                        format!("#{}", idx + 1)
+                    };
+                    painter.text(
+                        slot_rect.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::new(
+                            if slot.is_hero() { 13.0 } else { 11.5 },
+                            FontFamily::Proportional,
+                        ),
+                        if is_selected || slot.is_hero() {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_SECONDARY
+                        },
+                    );
+                }
+
+                if let (Some((c0, r0)), Some((c1, r1))) = (
+                    self.layout_editor_drag_start,
+                    self.layout_editor_drag_current,
+                ) {
+                    let mut bx0 = c0.min(c1);
+                    let mut by0 = r0.min(r1);
+                    let mut bx1 = c0.max(c1);
+                    let mut by1 = r0.max(r1);
+                    if bx0 != bx1 || by0 != by1 {
+                        loop {
+                            let mut changed = false;
+                            for s in &self.layout_editor_slots {
+                                if s.col_span == 0 || s.row_span == 0 {
+                                    continue;
+                                }
+                                let sx0 = s.col;
+                                let sy0 = s.row;
+                                let sx1 = s.col + s.col_span - 1;
+                                let sy1 = s.row + s.row_span - 1;
+                                if sx0 <= bx1 && sx1 >= bx0 && sy0 <= by1 && sy1 >= by0 {
+                                    let nx0 = bx0.min(sx0);
+                                    let ny0 = by0.min(sy0);
+                                    let nx1 = bx1.max(sx1);
+                                    let ny1 = by1.max(sy1);
+                                    if nx0 != bx0 || ny0 != by0 || nx1 != bx1 || ny1 != by1 {
+                                        bx0 = nx0;
+                                        by0 = ny0;
+                                        bx1 = nx1;
+                                        by1 = ny1;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if !changed {
+                                break;
+                            }
+                        }
+                    }
+                    let preview_rect = Rect::from_min_max(
+                        Pos2::new(
+                            canvas_rect.min.x + bx0 as f32 * cell_w,
+                            canvas_rect.min.y + by0 as f32 * cell_h,
+                        ),
+                        Pos2::new(
+                            canvas_rect.min.x + (bx1 + 1) as f32 * cell_w,
+                            canvas_rect.min.y + (by1 + 1) as f32 * cell_h,
+                        ),
+                    )
+                    .shrink(2.0);
+                    painter.rect_filled(
+                        preview_rect,
+                        Rounding::same(4.0),
+                        Color32::from_rgba_unmultiplied(56, 189, 248, 56),
+                    );
+                    painter.rect_stroke(
+                        preview_rect,
+                        Rounding::same(4.0),
+                        Stroke::new(2.0_f32, STATUS_ICE),
+                    );
+                }
+
+                ui.add_space(6.0);
+                let candidate = CustomLayout {
+                    name: self.layout_editor_name.clone(),
+                    grid_cols: cur_cols,
+                    grid_rows: cur_rows,
+                    slots: self.layout_editor_slots.clone(),
+                };
+                let validation = validate_custom_layout(&candidate, true);
+                if let Some(ref err_msg) = self.layout_editor_error {
+                    ui.label(RichText::new(err_msg).size(11.5).color(STATUS_AMBER));
+                } else {
+                    match &validation {
+                        Ok(()) => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Valid: {} camera slots on {}x{} grid",
+                                    candidate.slots.len(),
+                                    cur_cols,
+                                    cur_rows
+                                ))
+                                .size(11.5)
+                                .color(STATUS_EMERALD),
+                            );
+                        }
+                        Err(e) => {
+                            ui.label(RichText::new(e.to_string()).size(11.5).color(STATUS_CORAL));
+                        }
+                    }
+                }
+
+                ui.add_space(8.0);
+                let can_save = validation.is_ok();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            can_save,
+                            egui::Button::new(
+                                RichText::new("Save & Apply").strong().color(TEXT_PRIMARY),
+                            )
+                            .fill(status_ice_fill())
+                            .stroke(Stroke::new(1.0_f32, STATUS_ICE)),
+                        )
+                        .clicked()
+                    {
+                        submit_save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel_close = true;
+                    }
+                });
+            });
+
+        if submit_save {
+            let saved_name = self.layout_editor_name.trim().to_string();
+            let candidate = CustomLayout {
+                name: saved_name.clone(),
+                grid_cols: self.layout_editor_cols,
+                grid_rows: self.layout_editor_rows,
+                slots: self.layout_editor_slots.clone(),
+            };
+            match self
+                .app_cfg
+                .save_custom_layout(self.layout_editor_original_name.as_deref(), candidate)
+            {
+                Ok(mode_id) => {
+                    if self.playback_mgr.is_active() {
+                        self.exit_playback_to_live();
+                    }
+                    self.exit_fullscreen();
+                    self.app_cfg.active_view = None;
+                    self.app_cfg.layout_mode = mode_id;
+                    self.edit_app_cfg.custom_layouts = self.app_cfg.custom_layouts.clone();
+                    self.edit_app_cfg.saved_views = self.app_cfg.saved_views.clone();
+                    self.edit_app_cfg.active_view = self.app_cfg.active_view.clone();
+                    self.edit_app_cfg.layout_mode = self.app_cfg.layout_mode.clone();
+                    self.live_page = 0;
+                    let _ = self.app_cfg.save();
+                    self.sync_live_stream_visibility();
+                    self.show_layout_editor_modal = false;
+                    self.layout_editor_just_opened = false;
+                    self.layout_editor_drag_start = None;
+                    self.layout_editor_drag_current = None;
+                    self.layout_editor_selected_slot = None;
+                    self.layout_editor_error = None;
+                    self.show_toast_kind(
+                        ToastKind::Success,
+                        format!("Saved custom layout '{}'", saved_name),
+                    );
+                }
+                Err(e) => {
+                    self.layout_editor_error = Some(e.to_string());
+                }
+            }
+        } else if !open || cancel_close {
+            self.show_layout_editor_modal = false;
+            self.layout_editor_just_opened = false;
+            self.layout_editor_drag_start = None;
+            self.layout_editor_drag_current = None;
+            self.layout_editor_selected_slot = None;
+            self.layout_editor_error = None;
         }
     }
 }
@@ -8110,6 +8814,7 @@ impl eframe::App for CameraViewerApp {
             || self.show_shortcuts_modal
             || self.rename_modal_channel.is_some()
             || self.show_save_view_modal
+            || self.show_layout_editor_modal
             || self.timeline_ui.is_any_popup_open()
             || ctx.memory(|m| m.any_popup_open())
             || ctx.is_context_menu_open();
@@ -8282,6 +8987,7 @@ impl eframe::App for CameraViewerApp {
             || self.show_shortcuts_modal
             || self.rename_modal_channel.is_some()
             || self.show_save_view_modal
+            || self.show_layout_editor_modal
             || self.timeline_ui.is_any_popup_open()
             || ctx.memory(|m| m.any_popup_open())
             || ctx.is_context_menu_open()
@@ -8479,6 +9185,7 @@ impl eframe::App for CameraViewerApp {
         self.render_shortcuts_modal(ctx);
         self.render_rename_modal(ctx);
         self.render_save_view_modal(ctx);
+        self.render_layout_editor_modal(ctx);
         self.render_toast_stack(ctx, show_pb_dock);
 
         let now = Instant::now();
