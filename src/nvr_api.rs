@@ -604,7 +604,6 @@ impl NvrHttpClient {
             1,
             None,
         );
-        self.store_digest_challenge(target, challenge.clone(), 1);
 
         let resp2 = self
             .send_single_http_request(
@@ -657,7 +656,6 @@ impl NvrHttpClient {
                     1,
                     None,
                 );
-                self.store_digest_challenge(target, ch3, 1);
                 let resp3 = self
                     .send_single_http_request(
                         target,
@@ -668,16 +666,19 @@ impl NvrHttpClient {
                         body,
                     )
                     .await?;
-                drop(cold_guard);
                 if (300..=399).contains(&resp3.status) {
+                    drop(cold_guard);
                     return Err(format!(
                         "HTTP redirect {} refused by security policy",
                         resp3.status
                     ));
                 }
                 if resp3.status != 401 {
+                    self.store_digest_challenge(target, ch3, 1);
+                    drop(cold_guard);
                     return Ok(resp3);
                 }
+                drop(cold_guard);
             }
 
             self.evict_digest_challenge(target);
@@ -685,6 +686,7 @@ impl NvrHttpClient {
             return Err("401 Unauthorized: NVR rejected HTTP Digest credentials".to_string());
         }
 
+        self.store_digest_challenge(target, challenge, 1);
         drop(cold_guard);
         Ok(resp2)
     }
@@ -828,7 +830,6 @@ impl NvrHttpClient {
             1,
             None,
         );
-        self.store_digest_challenge(target, challenge.clone(), 1);
 
         let (mut reader2, status2, headers2, framing2) = self
             .open_single_http_stream(target, method, path_and_query, Some(&auth2), abort_flag)
@@ -875,7 +876,6 @@ impl NvrHttpClient {
                     1,
                     None,
                 );
-                self.store_digest_challenge(target, ch3, 1);
                 let (mut reader3, status3, _, framing3) = self
                     .open_single_http_stream(
                         target,
@@ -885,20 +885,25 @@ impl NvrHttpClient {
                         abort_flag,
                     )
                     .await?;
-                drop(cold_guard);
                 if (300..=399).contains(&status3) {
+                    drop(cold_guard);
                     return Err(format!(
                         "HTTP redirect {} refused by security policy",
                         status3
                     ));
                 }
                 if status3 == 200 {
+                    self.store_digest_challenge(target, ch3, 1);
+                    drop(cold_guard);
                     return Ok(Some((reader3, framing3)));
                 }
                 if status3 == 403 {
+                    drop(cold_guard);
                     return Err("403 Forbidden: loadfile.cgi denied access to channel".to_string());
                 }
                 if status3 != 401 {
+                    self.store_digest_challenge(target, ch3, 1);
+                    drop(cold_guard);
                     let err_preview =
                         read_bounded_http_body(&mut reader3, framing3, 4096)
                             .await
@@ -913,6 +918,7 @@ impl NvrHttpClient {
                         preview_str.trim()
                     ));
                 }
+                drop(cold_guard);
             }
 
             self.evict_digest_challenge(target);
@@ -920,6 +926,7 @@ impl NvrHttpClient {
             return Err("401 Unauthorized: loadfile.cgi rejected credentials (HTTP 401)".to_string());
         }
 
+        self.store_digest_challenge(target, challenge, 1);
         drop(cold_guard);
 
         if status2 == 403 {

@@ -2861,6 +2861,11 @@ fn ensure_segment_downloading(
                                 if let Ok(mut c) = cache_ref.lock() {
                                     c.record_segment_growth(key, new_len);
                                 }
+                                // Non-DHAV container (e.g. ISO MP4 `ftyp` from Intelbras/Dahua loadfile.cgi):
+                                // stop downloading early so Tier-1 immediately switches to RTSP playback.
+                                if new_len >= 65_536 && seg_bg.packet_len() == 0 {
+                                    return false;
+                                }
                                 true
                             }
                             Err(e) => {
@@ -3029,6 +3034,10 @@ fn run_dhav_tier1_pipeline(
             return DhavPipelineOutcome::SwitchToRtspFallback;
         }
         return DhavPipelineOutcome::FatalError(err);
+    }
+
+    if first_seg.packet_len() == 0 && first_seg.byte_len() > 0 {
+        return DhavPipelineOutcome::SwitchToRtspFallback;
     }
 
     let ffmpeg_bin = resolve_trusted_binary("ffmpeg");
