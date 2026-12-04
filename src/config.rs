@@ -597,6 +597,52 @@ pub fn layout_spec_for_mode(mode: &str, num_cameras: usize) -> LayoutSpec {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertConfig {
+    pub enabled: bool,
+    pub filter_ivs: bool,
+    pub filter_human_vehicle: bool,
+    pub filter_motion: bool,
+    pub filter_alarm: bool,
+    pub sound_enabled: bool,
+    pub sound_file_path: String,
+    pub sound_line_crossing: String,
+    pub sound_intrusion: String,
+    pub sound_human: String,
+    pub sound_vehicle: String,
+    pub sound_alarm: String,
+    pub sound_motion: String,
+    pub sound_cooldown_secs: u64,
+    pub tile_highlight_secs: u64,
+    pub desktop_notifications: bool,
+    pub show_toasts: bool,
+}
+
+impl Default for AlertConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            filter_ivs: true,
+            filter_human_vehicle: true,
+            filter_motion: false,
+            filter_alarm: true,
+            sound_enabled: true,
+            sound_file_path: String::new(),
+            sound_line_crossing: String::new(),
+            sound_intrusion: String::new(),
+            sound_human: String::new(),
+            sound_vehicle: String::new(),
+            sound_alarm: String::new(),
+            sound_motion: String::new(),
+            sound_cooldown_secs: 10,
+            tile_highlight_secs: 12,
+            desktop_notifications: true,
+            show_toasts: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -616,6 +662,7 @@ pub struct AppConfig {
     pub custom_layouts: Vec<CustomLayout>,
     pub saved_views: Vec<SavedView>,
     pub active_view: Option<String>,
+    pub alerts: AlertConfig,
 }
 
 impl Default for AppConfig {
@@ -657,6 +704,7 @@ impl Default for AppConfig {
             custom_layouts: Vec::new(),
             saved_views: Vec::new(),
             active_view: None,
+            alerts: AlertConfig::default(),
         }
     }
 }
