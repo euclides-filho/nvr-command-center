@@ -143,13 +143,41 @@ pub struct LiveAlertEvent {
     pub action: String,
 }
 
+fn is_vehicle_object_token(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    lower.contains("vehicle")
+        || lower.contains("car")
+        || lower.contains("truck")
+        || lower.contains("bus")
+        || lower.contains("van")
+        || lower.contains("motor")
+        || lower.contains("bicycle")
+        || lower.contains("nonmotor")
+}
+
+fn is_human_object_token(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    lower.contains("human")
+        || lower.contains("person")
+        || lower.contains("pedestrian")
+        || lower.contains("people")
+        || lower.contains("face")
+}
+
 impl LiveAlertEvent {
     pub fn friendly_type(&self) -> String {
         let lower = self.code.to_ascii_lowercase();
+        let obj = self.object_type.as_deref().unwrap_or("");
         if lower.contains("crosslinedetection") || lower.contains("linedetection") || lower.contains("tripwire") {
             "Line Crossing".to_string()
         } else if lower.contains("crossregiondetection") || lower.contains("fielddetection") || lower.contains("intrusion") {
-            "Intrusion".to_string()
+            if is_vehicle_object_token(obj) {
+                "Vehicle Intrusion".to_string()
+            } else if is_human_object_token(obj) {
+                "Person Intrusion".to_string()
+            } else {
+                "Intrusion".to_string()
+            }
         } else if lower.contains("facecompare") || lower.contains("facerecognition") || lower.contains("facedetection") {
             "Face Detection".to_string()
         } else if lower.contains("smartmotionhuman") {
@@ -196,10 +224,28 @@ impl LiveAlertEvent {
 
     /// Classifies this live alert into its audio category so each event type
     /// can play a distinct custom sound or distinct built-in chime.
+    /// When an area intrusion (`CrossRegionDetection`) identifies a Vehicle or Person/Human,
+    /// it routes to `Vehicle` or `Human` instead of generic `Intrusion`.
     pub fn sound_category(&self) -> AlertSoundCategory {
         let lower = self.code.to_ascii_lowercase();
         if lower.contains("crossline") || lower.contains("linedetection") || lower.contains("tripwire") {
             return AlertSoundCategory::LineCrossing;
+        }
+        let obj = self.object_type.as_deref().unwrap_or("");
+        if matches!(self.kind, NvrEventKind::Vehicle)
+            || lower.contains("vehicle")
+            || lower.contains("trafficjunction")
+            || lower.contains("plate")
+            || is_vehicle_object_token(obj)
+        {
+            return AlertSoundCategory::Vehicle;
+        }
+        if matches!(self.kind, NvrEventKind::Human)
+            || lower.contains("human")
+            || lower.contains("face")
+            || is_human_object_token(obj)
+        {
+            return AlertSoundCategory::Human;
         }
         if lower.contains("crossregion")
             || lower.contains("fielddetection")
@@ -207,28 +253,6 @@ impl LiveAlertEvent {
             || lower.contains("wander")
         {
             return AlertSoundCategory::Intrusion;
-        }
-        let obj_lower = self
-            .object_type
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if matches!(self.kind, NvrEventKind::Vehicle)
-            || lower.contains("vehicle")
-            || lower.contains("trafficjunction")
-            || lower.contains("plate")
-            || obj_lower.contains("vehicle")
-            || obj_lower.contains("car")
-        {
-            return AlertSoundCategory::Vehicle;
-        }
-        if matches!(self.kind, NvrEventKind::Human)
-            || lower.contains("human")
-            || lower.contains("face")
-            || obj_lower.contains("human")
-            || obj_lower.contains("person")
-        {
-            return AlertSoundCategory::Human;
         }
         if matches!(self.kind, NvrEventKind::Alarm)
             || lower.contains("alarm")
@@ -356,13 +380,19 @@ pub fn parse_dahua_event_chunk(payload: &str) -> Option<ParsedRawAlert> {
 
             object_type = val
                 .get("Object")
-                .and_then(|o| o.get("ObjectType"))
+                .and_then(|o| o.get("ObjectType").or_else(|| o.get("Type")))
                 .and_then(|v| v.as_str())
                 .or_else(|| {
                     val.get("Objects")
                         .and_then(|arr| arr.as_array())
                         .and_then(|arr| arr.first())
-                        .and_then(|o| o.get("ObjectType"))
+                        .and_then(|o| o.get("ObjectType").or_else(|| o.get("Type")))
+                        .and_then(|v| v.as_str())
+                })
+                .or_else(|| val.get("ObjectType").and_then(|v| v.as_str()))
+                .or_else(|| {
+                    val.get("SmartMotion")
+                        .and_then(|s| s.get("ObjectType"))
                         .and_then(|v| v.as_str())
                 })
                 .map(|s| s.trim().to_string())
@@ -1441,8 +1471,34 @@ mod tests {
             make("CrossLineDetection", NvrEventKind::Intrusion, Some("Human")).sound_category(),
             AlertSoundCategory::LineCrossing
         );
+        // Area intrusion with identified Vehicle or Human routes to Vehicle / Human sound
         assert_eq!(
             make("CrossRegionDetection", NvrEventKind::Intrusion, Some("Vehicle")).sound_category(),
+            AlertSoundCategory::Vehicle
+        );
+        assert_eq!(
+            make("CrossRegionDetection", NvrEventKind::Intrusion, Some("MotorVehicle")).sound_category(),
+            AlertSoundCategory::Vehicle
+        );
+        assert_eq!(
+            make("CrossRegionDetection", NvrEventKind::Intrusion, Some("Human")).sound_category(),
+            AlertSoundCategory::Human
+        );
+        assert_eq!(
+            make("CrossRegionDetection", NvrEventKind::Intrusion, Some("Vehicle")).friendly_type(),
+            "Vehicle Intrusion"
+        );
+        assert_eq!(
+            make("CrossRegionDetection", NvrEventKind::Intrusion, Some("Human")).friendly_type(),
+            "Person Intrusion"
+        );
+        // Generic intrusion without a specific object type stays Intrusion
+        assert_eq!(
+            make("CrossRegionDetection", NvrEventKind::Intrusion, None).sound_category(),
+            AlertSoundCategory::Intrusion
+        );
+        assert_eq!(
+            make("CrossRegionDetection", NvrEventKind::Intrusion, Some("Unknown")).sound_category(),
             AlertSoundCategory::Intrusion
         );
         assert_eq!(
