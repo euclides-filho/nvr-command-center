@@ -2,7 +2,7 @@ use crate::config::{expand_tilde, AlertConfig, NvrEnvConfig};
 use crate::nvr_api::{classify_event_token, NvrEventKind, NvrHttpClient};
 use chrono::Local;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -464,15 +464,140 @@ struct ListenerTarget {
     generation: u64,
 }
 
-/// Background NVR real-time event listener that maintains a single push stream
-/// and delivers `LiveAlertEvent` items to the UI thread without blocking rendering.
+/// Shared background alert dispatcher so audio playback and Linux desktop notifications
+/// fire immediately from the background NVR event thread — even when the GUI window is
+/// minimized or occluded by another app (e.g. under Wayland frame-throttling).
+struct AlertDispatcher {
+    alert_cfg: Mutex<AlertConfig>,
+    camera_names: Mutex<BTreeMap<usize, String>>,
+    muted: AtomicBool,
+    audio: Mutex<AlertAudioPlayer>,
+    last_sound_played_at: Mutex<Option<Instant>>,
+    pending: Mutex<VecDeque<LiveAlertEvent>>,
+    next_event_id: AtomicU64,
+    egui_ctx: Option<eframe::egui::Context>,
+    /// Disabled in unit tests so tests never spawn audio or notify-send.
+    side_effects_enabled: bool,
+}
+
+impl AlertDispatcher {
+    fn new(
+        alert_cfg: AlertConfig,
+        camera_names: BTreeMap<usize, String>,
+        egui_ctx: Option<eframe::egui::Context>,
+        side_effects_enabled: bool,
+    ) -> Self {
+        Self {
+            alert_cfg: Mutex::new(alert_cfg),
+            camera_names: Mutex::new(camera_names),
+            muted: AtomicBool::new(false),
+            audio: Mutex::new(AlertAudioPlayer::new()),
+            last_sound_played_at: Mutex::new(None),
+            pending: Mutex::new(VecDeque::with_capacity(64)),
+            next_event_id: AtomicU64::new(1),
+            egui_ctx,
+            side_effects_enabled,
+        }
+    }
+
+    fn camera_display_name(&self, ch: usize) -> String {
+        if let Ok(map) = self.camera_names.lock() {
+            if let Some(name) = map.get(&ch) {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        format!("Cam {}", ch)
+    }
+
+    /// Processes an incoming parsed NVR event on the background thread:
+    /// 1) Applies `AlertConfig` filters
+    /// 2) Fires desktop notification & per-event audio immediately (even when minimized/occluded)
+    /// 3) Enqueues `LiveAlertEvent` for the UI (Alert History, tile highlight, toast) and wakes egui
+    fn handle_parsed_alert(&self, raw: ParsedRawAlert) {
+        let cfg = match self.alert_cfg.lock() {
+            Ok(g) => g.clone(),
+            Err(_) => return,
+        };
+        if !should_trigger_alert(&cfg, raw.kind, &raw.code) {
+            return;
+        }
+
+        let ev = LiveAlertEvent {
+            id: self.next_event_id.fetch_add(1, Ordering::Relaxed),
+            timestamp_ms: Local::now().timestamp_millis(),
+            channel: raw.channel,
+            code: raw.code,
+            kind: raw.kind,
+            rule_name: raw.rule_name,
+            object_type: raw.object_type,
+            action: raw.action,
+        };
+
+        if self.side_effects_enabled {
+            self.fire_background_side_effects(&cfg, &ev, false);
+        }
+
+        if let Ok(mut q) = self.pending.lock() {
+            while q.len() >= MAX_PENDING_ALERTS {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
+
+        if let Some(ref ctx) = self.egui_ctx {
+            ctx.request_repaint();
+        }
+    }
+
+    fn fire_background_side_effects(
+        &self,
+        cfg: &AlertConfig,
+        ev: &LiveAlertEvent,
+        force_sound: bool,
+    ) {
+        let cam_name = self.camera_display_name(ev.channel);
+        let badge = ev.summary_badge();
+
+        if cfg.desktop_notifications {
+            send_desktop_notification(&format!("NVR Alert - {}", cam_name), &badge);
+        }
+
+        if cfg.sound_enabled && !self.muted.load(Ordering::Acquire) {
+            let now = Instant::now();
+            let cooldown = Duration::from_secs(cfg.sound_cooldown_secs);
+            let cooldown_ok = force_sound
+                || self
+                    .last_sound_played_at
+                    .lock()
+                    .ok()
+                    .map(|g| g.map(|t| now.duration_since(t) >= cooldown).unwrap_or(true))
+                    .unwrap_or(true);
+            if cooldown_ok {
+                let category = ev.sound_category();
+                if let Ok(mut player) = self.audio.lock() {
+                    if player.play_for_category(cfg, category).is_ok() {
+                        if let Ok(mut last) = self.last_sound_played_at.lock() {
+                            *last = Some(now);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Background NVR real-time event listener that maintains a single push stream,
+/// fires audio & desktop notifications immediately in the background, and delivers
+/// `LiveAlertEvent` items to the UI thread without blocking rendering.
 pub struct AlertManager {
     target: Arc<Mutex<ListenerTarget>>,
     status: Arc<Mutex<AlertStreamStatus>>,
-    pending: Arc<Mutex<VecDeque<LiveAlertEvent>>>,
+    dispatcher: Arc<AlertDispatcher>,
     stop_flag: Arc<AtomicBool>,
     reconnect_flag: Arc<AtomicBool>,
-    next_event_id: Arc<AtomicU64>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -480,8 +605,11 @@ impl AlertManager {
     pub fn start(
         nvr_http: Arc<NvrHttpClient>,
         env_cfg: NvrEnvConfig,
-        enabled: bool,
+        alert_cfg: AlertConfig,
+        camera_names: BTreeMap<usize, String>,
+        egui_ctx: eframe::egui::Context,
     ) -> Self {
+        let enabled = alert_cfg.enabled;
         let initial_status = if !enabled {
             AlertStreamStatus::Disabled
         } else if env_cfg.password.trim().is_empty() {
@@ -495,17 +623,20 @@ impl AlertManager {
             generation: 1,
         }));
         let status = Arc::new(Mutex::new(initial_status));
-        let pending = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
+        let dispatcher = Arc::new(AlertDispatcher::new(
+            alert_cfg,
+            camera_names,
+            Some(egui_ctx),
+            true,
+        ));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let reconnect_flag = Arc::new(AtomicBool::new(false));
-        let next_event_id = Arc::new(AtomicU64::new(1));
 
         let t_target = Arc::clone(&target);
         let t_status = Arc::clone(&status);
-        let t_pending = Arc::clone(&pending);
+        let t_dispatcher = Arc::clone(&dispatcher);
         let t_stop = Arc::clone(&stop_flag);
         let t_reconnect = Arc::clone(&reconnect_flag);
-        let t_next_id = Arc::clone(&next_event_id);
 
         let worker = std::thread::Builder::new()
             .name("nvr-alert-listener".to_string())
@@ -521,10 +652,9 @@ impl AlertManager {
                     nvr_http,
                     t_target,
                     t_status,
-                    t_pending,
+                    t_dispatcher,
                     t_stop,
                     t_reconnect,
-                    t_next_id,
                 ));
             })
             .ok();
@@ -532,23 +662,85 @@ impl AlertManager {
         Self {
             target,
             status,
-            pending,
+            dispatcher,
             stop_flag,
             reconnect_flag,
-            next_event_id,
             worker,
         }
     }
 
-    pub fn update_config(&self, env_cfg: &NvrEnvConfig, enabled: bool) {
+    pub fn update_config(
+        &self,
+        env_cfg: &NvrEnvConfig,
+        alert_cfg: &AlertConfig,
+        camera_names: &BTreeMap<usize, String>,
+    ) {
+        if let Ok(mut g) = self.dispatcher.alert_cfg.lock() {
+            *g = alert_cfg.clone();
+        }
+        if let Ok(mut g) = self.dispatcher.camera_names.lock() {
+            *g = camera_names.clone();
+        }
         if let Ok(mut guard) = self.target.lock() {
-            if guard.env_cfg != *env_cfg || guard.enabled != enabled {
+            if guard.env_cfg != *env_cfg || guard.enabled != alert_cfg.enabled {
                 guard.env_cfg = env_cfg.clone();
-                guard.enabled = enabled;
+                guard.enabled = alert_cfg.enabled;
                 guard.generation = guard.generation.wrapping_add(1);
                 self.reconnect_flag.store(true, Ordering::Release);
             }
         }
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.dispatcher.muted.store(muted, Ordering::Release);
+        if muted {
+            self.stop_sound();
+        }
+    }
+
+    pub fn is_sound_playing(&self) -> bool {
+        self.dispatcher
+            .audio
+            .lock()
+            .map(|mut p| p.is_playing())
+            .unwrap_or(false)
+    }
+
+    pub fn stop_sound(&self) {
+        if let Ok(mut p) = self.dispatcher.audio.lock() {
+            p.stop();
+        }
+    }
+
+    pub fn play_for_category(
+        &self,
+        cfg: &AlertConfig,
+        category: AlertSoundCategory,
+    ) -> Result<(), String> {
+        let mut p = self
+            .dispatcher
+            .audio
+            .lock()
+            .map_err(|_| "Audio player lock poisoned".to_string())?;
+        p.play_for_category(cfg, category)
+    }
+
+    pub fn play_with_category(
+        &self,
+        custom_path: &str,
+        category: Option<AlertSoundCategory>,
+        speed_pct: u16,
+    ) -> Result<(), String> {
+        let mut p = self
+            .dispatcher
+            .audio
+            .lock()
+            .map_err(|_| "Audio player lock poisoned".to_string())?;
+        p.play_with_category(custom_path, category, speed_pct)
+    }
+
+    pub fn trigger_simulated_side_effects(&self, cfg: &AlertConfig, ev: &LiveAlertEvent) {
+        self.dispatcher.fire_background_side_effects(cfg, ev, true);
     }
 
     pub fn status(&self) -> AlertStreamStatus {
@@ -560,7 +752,7 @@ impl AlertManager {
 
     pub fn drain_events(&self) -> Vec<LiveAlertEvent> {
         let mut out = Vec::new();
-        if let Ok(mut guard) = self.pending.lock() {
+        if let Ok(mut guard) = self.dispatcher.pending.lock() {
             while let Some(ev) = guard.pop_front() {
                 out.push(ev);
             }
@@ -569,7 +761,7 @@ impl AlertManager {
     }
 
     pub fn next_synthetic_id(&self) -> u64 {
-        self.next_event_id.fetch_add(1, Ordering::Relaxed)
+        self.dispatcher.next_event_id.fetch_add(1, Ordering::Relaxed)
     }
 }
 
@@ -577,6 +769,7 @@ impl Drop for AlertManager {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         self.reconnect_flag.store(true, Ordering::Release);
+        self.stop_sound();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -589,37 +782,13 @@ fn set_status(slot: &Arc<Mutex<AlertStreamStatus>>, new_status: AlertStreamStatu
     }
 }
 
-fn push_live_event(
-    pending: &Arc<Mutex<VecDeque<LiveAlertEvent>>>,
-    next_id: &Arc<AtomicU64>,
-    raw: ParsedRawAlert,
-) {
-    let ev = LiveAlertEvent {
-        id: next_id.fetch_add(1, Ordering::Relaxed),
-        timestamp_ms: Local::now().timestamp_millis(),
-        channel: raw.channel,
-        code: raw.code,
-        kind: raw.kind,
-        rule_name: raw.rule_name,
-        object_type: raw.object_type,
-        action: raw.action,
-    };
-    if let Ok(mut q) = pending.lock() {
-        while q.len() >= MAX_PENDING_ALERTS {
-            q.pop_front();
-        }
-        q.push_back(ev);
-    }
-}
-
 async fn run_alert_loop(
     nvr_http: Arc<NvrHttpClient>,
     target: Arc<Mutex<ListenerTarget>>,
     status: Arc<Mutex<AlertStreamStatus>>,
-    pending: Arc<Mutex<VecDeque<LiveAlertEvent>>>,
+    dispatcher: Arc<AlertDispatcher>,
     stop_flag: Arc<AtomicBool>,
     reconnect_flag: Arc<AtomicBool>,
-    next_event_id: Arc<AtomicU64>,
 ) {
     let mut backoff_secs: u64 = 2;
 
@@ -680,8 +849,7 @@ async fn run_alert_loop(
                     &mut reader,
                     is_chunked,
                     is_hikvision,
-                    &pending,
-                    &next_event_id,
+                    &dispatcher,
                     &stop_flag,
                     &reconnect_flag,
                 )
@@ -746,8 +914,7 @@ async fn read_multipart_event_stream<R: AsyncRead + Unpin>(
     reader: &mut tokio::io::BufReader<R>,
     is_chunked: bool,
     is_hikvision: bool,
-    pending: &Arc<Mutex<VecDeque<LiveAlertEvent>>>,
-    next_event_id: &Arc<AtomicU64>,
+    dispatcher: &AlertDispatcher,
     stop_flag: &AtomicBool,
     reconnect_flag: &AtomicBool,
 ) -> Option<String> {
@@ -755,8 +922,7 @@ async fn read_multipart_event_stream<R: AsyncRead + Unpin>(
         read_chunked_multipart_stream(
             reader,
             is_hikvision,
-            pending,
-            next_event_id,
+            dispatcher,
             stop_flag,
             reconnect_flag,
         )
@@ -765,8 +931,7 @@ async fn read_multipart_event_stream<R: AsyncRead + Unpin>(
         read_raw_multipart_stream(
             reader,
             is_hikvision,
-            pending,
-            next_event_id,
+            dispatcher,
             stop_flag,
             reconnect_flag,
         )
@@ -832,8 +997,7 @@ async fn read_exact_interruptible<R: AsyncRead + Unpin>(
 async fn read_raw_multipart_stream<R: AsyncRead + Unpin>(
     reader: &mut tokio::io::BufReader<R>,
     is_hikvision: bool,
-    pending: &Arc<Mutex<VecDeque<LiveAlertEvent>>>,
-    next_event_id: &Arc<AtomicU64>,
+    dispatcher: &AlertDispatcher,
     stop_flag: &AtomicBool,
     reconnect_flag: &AtomicBool,
 ) -> Option<String> {
@@ -866,7 +1030,7 @@ async fn read_raw_multipart_stream<R: AsyncRead + Unpin>(
 
         if trimmed.starts_with("--") && trimmed.len() >= 4 {
             if !body_accum.trim().is_empty() {
-                dispatch_parsed_chunk(&body_accum, is_hikvision, pending, next_event_id);
+                dispatch_parsed_chunk(&body_accum, is_hikvision, dispatcher);
                 body_accum.clear();
             }
             current_part_headers = true;
@@ -894,7 +1058,7 @@ async fn read_raw_multipart_stream<R: AsyncRead + Unpin>(
                         return Some(e);
                     }
                     let text = String::from_utf8_lossy(&exact);
-                    dispatch_parsed_chunk(&text, is_hikvision, pending, next_event_id);
+                    dispatch_parsed_chunk(&text, is_hikvision, dispatcher);
                 }
             } else if let Some((k, v)) = trimmed.split_once(':') {
                 if k.trim().eq_ignore_ascii_case("content-length") {
@@ -913,8 +1077,7 @@ async fn read_raw_multipart_stream<R: AsyncRead + Unpin>(
 async fn read_chunked_multipart_stream<R: AsyncRead + Unpin>(
     reader: &mut tokio::io::BufReader<R>,
     is_hikvision: bool,
-    pending: &Arc<Mutex<VecDeque<LiveAlertEvent>>>,
-    next_event_id: &Arc<AtomicU64>,
+    dispatcher: &AlertDispatcher,
     stop_flag: &AtomicBool,
     reconnect_flag: &AtomicBool,
 ) -> Option<String> {
@@ -967,7 +1130,7 @@ async fn read_chunked_multipart_stream<R: AsyncRead + Unpin>(
                 .await;
 
         stream_text.push_str(&String::from_utf8_lossy(&data));
-        drain_buffered_multipart_chunks(&mut stream_text, is_hikvision, pending, next_event_id);
+        drain_buffered_multipart_chunks(&mut stream_text, is_hikvision, dispatcher);
         if stream_text.len() > MAX_MULTIPART_PART_BYTES {
             stream_text.clear();
         }
@@ -977,8 +1140,7 @@ async fn read_chunked_multipart_stream<R: AsyncRead + Unpin>(
 fn drain_buffered_multipart_chunks(
     buf: &mut String,
     is_hikvision: bool,
-    pending: &Arc<Mutex<VecDeque<LiveAlertEvent>>>,
-    next_event_id: &Arc<AtomicU64>,
+    dispatcher: &AlertDispatcher,
 ) {
     // Split complete parts whenever a subsequent `--boundary` marker appears,
     // or directly parse if the buffer already contains a complete Dahua/XML payload.
@@ -1009,11 +1171,11 @@ fn drain_buffered_multipart_chunks(
             }
             let payload = buf[body_start..body_start + len].to_string();
             buf.drain(..body_start + len);
-            dispatch_parsed_chunk(&payload, is_hikvision, pending, next_event_id);
+            dispatch_parsed_chunk(&payload, is_hikvision, dispatcher);
         } else if let Some(next_b) = buf[body_start..].find("\n--") {
             let payload = buf[body_start..body_start + next_b].to_string();
             buf.drain(..body_start + next_b + 1);
-            dispatch_parsed_chunk(&payload, is_hikvision, pending, next_event_id);
+            dispatch_parsed_chunk(&payload, is_hikvision, dispatcher);
         } else {
             break;
         }
@@ -1023,8 +1185,7 @@ fn drain_buffered_multipart_chunks(
 fn dispatch_parsed_chunk(
     payload: &str,
     is_hikvision: bool,
-    pending: &Arc<Mutex<VecDeque<LiveAlertEvent>>>,
-    next_event_id: &Arc<AtomicU64>,
+    dispatcher: &AlertDispatcher,
 ) {
     let parsed = if is_hikvision {
         parse_hikvision_alert_xml(payload)
@@ -1032,7 +1193,7 @@ fn dispatch_parsed_chunk(
         parse_dahua_event_chunk(payload)
     };
     if let Some(raw) = parsed {
-        push_live_event(pending, next_event_id, raw);
+        dispatcher.handle_parsed_alert(raw);
     }
 }
 
@@ -1079,15 +1240,17 @@ impl AlertAudioPlayer {
         category: AlertSoundCategory,
     ) -> Result<(), String> {
         let custom = category.resolve_custom_path(cfg).unwrap_or("");
-        self.play_with_category(custom, Some(category))
+        self.play_with_category(custom, Some(category), cfg.sound_speed_pct)
     }
 
     /// Plays `custom_path` if non-empty, otherwise generates and plays a built-in WAV chime
     /// (distinct per `category` when `Some`, or the default dual-tone chime when `None`).
+    /// `speed_pct` controls playback speed in percent (`50..=200`, where `100` = 1.0x normal).
     pub fn play_with_category(
         &mut self,
         custom_path: &str,
         category: Option<AlertSoundCategory>,
+        speed_pct: u16,
     ) -> Result<(), String> {
         self.stop();
 
@@ -1101,59 +1264,54 @@ impl AlertAudioPlayer {
             self.ensure_chime(category)?
         };
 
+        let clamped_pct = speed_pct.clamp(50, 200);
+        let speed_f = clamped_pct as f32 / 100.0;
+        let path_str = target_path.to_string_lossy().into_owned();
+
+        let mut ffplay_args = vec![
+            "-nodisp".to_string(),
+            "-autoexit".to_string(),
+            "-loglevel".to_string(),
+            "quiet".to_string(),
+        ];
+        if clamped_pct != 100 {
+            ffplay_args.push("-af".to_string());
+            ffplay_args.push(format!("atempo={:.2}", speed_f));
+        }
+        ffplay_args.push(path_str.clone());
+
+        let mut mpv_args = vec!["--no-video".to_string(), "--really-quiet".to_string()];
+        if clamped_pct != 100 {
+            mpv_args.push(format!("--speed={:.2}", speed_f));
+        }
+        mpv_args.push(path_str.clone());
+
         let ext = target_path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        // For WAV/OGG/FLAC, paplay/pw-play are ultra-fast and low-overhead; for MP3/M4A/anything, ffplay handles all codecs.
-        let candidates: Vec<(&str, Vec<String>)> = if matches!(ext.as_str(), "wav" | "ogg" | "flac") {
+        // When custom playback speed is requested, prefer ffplay/mpv (which support pitch-preserving tempo).
+        // At 1.0x for WAV/OGG/FLAC, paplay/pw-play remain ultra-fast with zero startup latency.
+        let candidates: Vec<(&str, Vec<String>)> = if clamped_pct != 100 {
             vec![
-                (
-                    "paplay",
-                    vec![target_path.to_string_lossy().into_owned()],
-                ),
-                (
-                    "pw-play",
-                    vec![target_path.to_string_lossy().into_owned()],
-                ),
-                (
-                    "ffplay",
-                    vec![
-                        "-nodisp".to_string(),
-                        "-autoexit".to_string(),
-                        "-loglevel".to_string(),
-                        "quiet".to_string(),
-                        target_path.to_string_lossy().into_owned(),
-                    ],
-                ),
-                ("aplay", vec!["-q".to_string(), target_path.to_string_lossy().into_owned()]),
+                ("ffplay", ffplay_args),
+                ("mpv", mpv_args),
+                ("paplay", vec![path_str]),
+            ]
+        } else if matches!(ext.as_str(), "wav" | "ogg" | "flac") {
+            vec![
+                ("paplay", vec![path_str.clone()]),
+                ("pw-play", vec![path_str.clone()]),
+                ("ffplay", ffplay_args),
+                ("aplay", vec!["-q".to_string(), path_str]),
             ]
         } else {
             vec![
-                (
-                    "ffplay",
-                    vec![
-                        "-nodisp".to_string(),
-                        "-autoexit".to_string(),
-                        "-loglevel".to_string(),
-                        "quiet".to_string(),
-                        target_path.to_string_lossy().into_owned(),
-                    ],
-                ),
-                (
-                    "mpv",
-                    vec![
-                        "--no-video".to_string(),
-                        "--really-quiet".to_string(),
-                        target_path.to_string_lossy().into_owned(),
-                    ],
-                ),
-                (
-                    "paplay",
-                    vec![target_path.to_string_lossy().into_owned()],
-                ),
+                ("ffplay", ffplay_args),
+                ("mpv", mpv_args),
+                ("paplay", vec![path_str]),
             ]
         };
 
@@ -1555,22 +1713,20 @@ mod tests {
             stop_body
         );
         let mut reader = tokio::io::BufReader::new(wire.as_bytes());
-        let pending = Arc::new(Mutex::new(VecDeque::new()));
-        let next_id = Arc::new(AtomicU64::new(1));
+        let dispatcher = AlertDispatcher::new(AlertConfig::default(), BTreeMap::new(), None, false);
         let stop = AtomicBool::new(false);
         let reconnect = AtomicBool::new(false);
 
         let _ = read_raw_multipart_stream(
             &mut reader,
             false,
-            &pending,
-            &next_id,
+            &dispatcher,
             &stop,
             &reconnect,
         )
         .await;
 
-        let q = pending.lock().unwrap();
+        let q = dispatcher.pending.lock().unwrap();
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].channel, 2);
         assert_eq!(q[0].code, "CrossLineDetection");

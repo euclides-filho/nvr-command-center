@@ -1,6 +1,6 @@
 use crate::alerts::{
-    send_desktop_notification, should_trigger_alert, spawn_audio_file_picker, AlertAudioPlayer,
-    AlertManager, AlertSoundCategory, AlertStreamStatus, AudioPickerTarget, LiveAlertEvent,
+    spawn_audio_file_picker, AlertManager, AlertSoundCategory, AlertStreamStatus,
+    AudioPickerTarget, LiveAlertEvent,
 };
 use crate::auth_gateway::{AuthCircuitBreaker, AuthGateway};
 use crate::config::{
@@ -1029,13 +1029,11 @@ pub struct CameraViewerApp {
     manual_net_override_until: Option<Instant>,
 
     alert_mgr: AlertManager,
-    alert_audio: AlertAudioPlayer,
     alert_history: VecDeque<LiveAlertEvent>,
     active_tile_alerts: BTreeMap<usize, ActiveTileAlert>,
     show_alert_drawer: bool,
     unread_alert_count: usize,
     alert_muted: bool,
-    last_sound_played_at: Option<Instant>,
     audio_picker_result: AudioPickerResultSlot,
 }
 
@@ -1117,7 +1115,9 @@ impl CameraViewerApp {
         let alert_mgr = AlertManager::start(
             Arc::clone(&nvr_http),
             env_cfg.clone(),
-            app_cfg.alerts.enabled,
+            app_cfg.alerts.clone(),
+            app_cfg.camera_names.clone(),
+            cc.egui_ctx.clone(),
         );
         let playback_mgr = PlaybackManager::new(
             env_cfg.clone(),
@@ -1216,13 +1216,11 @@ impl CameraViewerApp {
             last_auto_net_switch: None,
             manual_net_override_until: None,
             alert_mgr,
-            alert_audio: AlertAudioPlayer::new(),
             alert_history: VecDeque::with_capacity(64),
             active_tile_alerts: BTreeMap::new(),
             show_alert_drawer: false,
             unread_alert_count: 0,
             alert_muted: false,
-            last_sound_played_at: None,
             audio_picker_result: Arc::new(Mutex::new(None)),
         }
     }
@@ -2134,8 +2132,11 @@ impl CameraViewerApp {
         self.reset_tiles_for_restart();
         self.stream_mgr.update_env_and_restart(self.env_cfg.clone());
         self.playback_mgr.update_env(self.env_cfg.clone());
-        self.alert_mgr
-            .update_config(&self.env_cfg, self.app_cfg.alerts.enabled);
+        self.alert_mgr.update_config(
+            &self.env_cfg,
+            &self.app_cfg.alerts,
+            &self.app_cfg.camera_names,
+        );
         if self.all_paused {
             self.stream_mgr.set_all_paused(true);
         }
@@ -2528,8 +2529,11 @@ impl CameraViewerApp {
 
         self.app_cfg = next_app_cfg;
         self.edit_app_cfg = self.app_cfg.clone();
-        self.alert_mgr
-            .update_config(&self.env_cfg, self.app_cfg.alerts.enabled);
+        self.alert_mgr.update_config(
+            &self.env_cfg,
+            &self.app_cfg.alerts,
+            &self.app_cfg.camera_names,
+        );
         self.show_password = false;
         self.sync_window_title(ctx);
 
@@ -3992,27 +3996,32 @@ impl CameraViewerApp {
             ctx.request_repaint();
         }
 
-        // Drain incoming live NVR alerts from background listener
+        // Drain incoming live NVR alerts (already filtered & audio/desktop-notified in background thread)
         let incoming = self.alert_mgr.drain_events();
         for ev in incoming {
-            if should_trigger_alert(&self.app_cfg.alerts, ev.kind, &ev.code) {
-                self.trigger_alert_event(ev, false);
-                ctx.request_repaint();
-            }
+            self.record_ui_alert_event(ev);
+            ctx.request_repaint();
         }
     }
 
-    fn trigger_alert_event(&mut self, ev: LiveAlertEvent, force_sound: bool) {
+    fn record_ui_alert_event(&mut self, ev: LiveAlertEvent) {
         let now = Instant::now();
         let highlight_secs = self.app_cfg.alerts.tile_highlight_secs.clamp(2, 120);
-        self.active_tile_alerts.insert(
-            ev.channel,
-            ActiveTileAlert {
-                event: ev.clone(),
-                started_at: now,
-                expires_at: now + Duration::from_secs(highlight_secs),
-            },
-        );
+        let age_ms = Local::now()
+            .timestamp_millis()
+            .saturating_sub(ev.timestamp_ms);
+        let is_fresh = age_ms < (highlight_secs as i64) * 1000;
+
+        if is_fresh {
+            self.active_tile_alerts.insert(
+                ev.channel,
+                ActiveTileAlert {
+                    event: ev.clone(),
+                    started_at: now,
+                    expires_at: now + Duration::from_secs(highlight_secs),
+                },
+            );
+        }
 
         while self.alert_history.len() >= MAX_ALERT_HISTORY {
             self.alert_history.pop_back();
@@ -4022,40 +4031,10 @@ impl CameraViewerApp {
             self.unread_alert_count = self.unread_alert_count.saturating_add(1);
         }
 
-        let cam_name = self.app_cfg.camera_display_name(ev.channel);
-        let badge = ev.summary_badge();
-        let toast_msg = format!("ALERT [{}]: {}", cam_name, badge);
-
-        if self.app_cfg.alerts.show_toasts {
-            self.show_toast_kind(ToastKind::Warning, toast_msg.clone());
-        }
-
-        if self.app_cfg.alerts.desktop_notifications {
-            send_desktop_notification(&format!("NVR Alert - {}", cam_name), &badge);
-        }
-
-        if self.app_cfg.alerts.sound_enabled && !self.alert_muted {
-            let cooldown = Duration::from_secs(self.app_cfg.alerts.sound_cooldown_secs);
-            let cooldown_ok = force_sound
-                || self
-                    .last_sound_played_at
-                    .map(|t| now.duration_since(t) >= cooldown)
-                    .unwrap_or(true);
-            if cooldown_ok {
-                let category = ev.sound_category();
-                match self
-                    .alert_audio
-                    .play_for_category(&self.app_cfg.alerts, category)
-                {
-                    Ok(()) => self.last_sound_played_at = Some(now),
-                    Err(err) => {
-                        self.show_toast_kind(
-                            ToastKind::Error,
-                            format!("Alert audio failed: {}", err),
-                        );
-                    }
-                }
-            }
+        if is_fresh && self.app_cfg.alerts.show_toasts {
+            let cam_name = self.app_cfg.camera_display_name(ev.channel);
+            let badge = ev.summary_badge();
+            self.show_toast_kind(ToastKind::Warning, format!("ALERT [{}]: {}", cam_name, badge));
         }
     }
 
@@ -4075,7 +4054,9 @@ impl CameraViewerApp {
             object_type: Some("Human".to_string()),
             action: "Start".to_string(),
         };
-        self.trigger_alert_event(ev, true);
+        self.alert_mgr
+            .trigger_simulated_side_effects(&self.app_cfg.alerts, &ev);
+        self.record_ui_alert_event(ev);
     }
 
     fn render_alert_history_panel(&mut self, ctx: &egui::Context) {
@@ -4156,17 +4137,15 @@ impl CameraViewerApp {
                     .clicked()
                     {
                         self.alert_muted = !self.alert_muted;
-                        if self.alert_muted {
-                            self.alert_audio.stop();
-                        }
+                        self.alert_mgr.set_muted(self.alert_muted);
                     }
 
-                    if self.alert_audio.is_playing()
+                    if self.alert_mgr.is_sound_playing()
                         && draw_pill_button(ui, "Stop Sound", true, PillAccent::Coral, false)
                             .on_hover_text("Stop currently playing alert audio")
                             .clicked()
                     {
-                        self.alert_audio.stop();
+                        self.alert_mgr.stop_sound();
                     }
 
                     if ui
@@ -4643,12 +4622,12 @@ impl CameraViewerApp {
                         }
                     }
 
-                    if self.alert_audio.is_playing()
+                    if self.alert_mgr.is_sound_playing()
                         && draw_pill_button(ui, "Stop Sound", true, PillAccent::Coral, false)
                             .on_hover_text("Stop currently playing alert audio")
                             .clicked()
                     {
-                        self.alert_audio.stop();
+                        self.alert_mgr.stop_sound();
                     }
                 }
 
@@ -8358,7 +8337,7 @@ impl CameraViewerApp {
                                                 .clicked()
                                             {
                                                 if let Err(err) = self
-                                                    .alert_audio
+                                                    .alert_mgr
                                                     .play_for_category(&self.edit_app_cfg.alerts, cat)
                                                 {
                                                     test_play_err = Some(err);
@@ -8409,9 +8388,10 @@ impl CameraViewerApp {
                                             .on_hover_text("Play default fallback sound")
                                             .clicked()
                                         {
-                                            if let Err(err) = self.alert_audio.play_with_category(
+                                            if let Err(err) = self.alert_mgr.play_with_category(
                                                 &self.edit_app_cfg.alerts.sound_file_path,
                                                 None,
+                                                self.edit_app_cfg.alerts.sound_speed_pct,
                                             ) {
                                                 test_play_err = Some(err);
                                             }
@@ -8435,10 +8415,10 @@ impl CameraViewerApp {
 
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
-                                    if self.alert_audio.is_playing()
+                                    if self.alert_mgr.is_sound_playing()
                                         && ui.button("Stop Sound").clicked()
                                     {
-                                        self.alert_audio.stop();
+                                        self.alert_mgr.stop_sound();
                                     }
                                     if ui
                                         .button("Simulate Alert")
@@ -8450,6 +8430,30 @@ impl CameraViewerApp {
                                 });
 
                                 ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Audio playback speed:");
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.edit_app_cfg.alerts.sound_speed_pct,
+                                            50..=200,
+                                        )
+                                        .step_by(5.0)
+                                        .custom_formatter(|v, _| format!("{:.2}x", v / 100.0)),
+                                    );
+                                    for (lbl, pct) in [
+                                        ("1.0x", 100u16),
+                                        ("1.25x", 125u16),
+                                        ("1.5x", 150u16),
+                                        ("2.0x", 200u16),
+                                    ] {
+                                        let active = self.edit_app_cfg.alerts.sound_speed_pct == pct;
+                                        if ui.selectable_label(active, lbl).clicked() {
+                                            self.edit_app_cfg.alerts.sound_speed_pct = pct;
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(2.0);
                                 ui.horizontal(|ui| {
                                     ui.label("Sound cooldown (seconds):");
                                     ui.add(
