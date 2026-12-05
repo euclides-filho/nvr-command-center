@@ -7,8 +7,8 @@ use crate::config::{
     create_private_file_exclusive, custom_layout_mode_id, custom_layout_name_from_mode,
     ensure_private_dir, expand_tilde, layout_spec_for_mode, merge_slots_in_rect,
     reject_any_symlink_component, resize_custom_grid, resolve_trusted_binary, save_env_config,
-    split_slot_to_unit_cells, uniform_slots, validate_custom_layout, AppConfig, CustomLayout,
-    LayoutSlot, LayoutSpec, NvrEnvConfig, CUSTOM_GRID_MAX_DIM, CUSTOM_GRID_MIN_DIM,
+    split_slot_to_unit_cells, uniform_slots, validate_custom_layout, AppConfig, AspectMode,
+    CustomLayout, LayoutSlot, LayoutSpec, NvrEnvConfig, CUSTOM_GRID_MAX_DIM, CUSTOM_GRID_MIN_DIM,
 };
 use crate::nvr_api::{epoch_ms_to_local_naive, local_naive_to_epoch_ms, NvrHttpClient};
 use crate::p2p::{is_lan_reachable, P2PTunnelManager};
@@ -88,8 +88,8 @@ fn safe_clamp_f32(val: f32, min: f32, max: f32) -> f32 {
     val.clamp(lo, hi)
 }
 
-fn compute_video_rect(tile_rect: Rect, aspect_fit_16_9: bool, tex_w: u32, tex_h: u32) -> Rect {
-    if !aspect_fit_16_9 {
+fn compute_video_rect(tile_rect: Rect, aspect_mode: AspectMode, tex_w: u32, tex_h: u32) -> Rect {
+    if aspect_mode != AspectMode::Fit {
         return tile_rect;
     }
     let avail_w = tile_rect.width().max(1.0);
@@ -133,6 +133,18 @@ fn apply_cover_crop_uv(uv_rect: Rect, target_aspect: f32, source_aspect: f32) ->
         // Tile is taller/narrower than video: preserve full UV height, center-crop UV width
         let keep_w = (uv_w * (target_aspect / cur_phys_aspect)).clamp(1e-4, uv_w);
         Rect::from_center_size(uv_rect.center(), Vec2::new(keep_w, uv_h))
+    }
+}
+
+fn compute_render_uv(
+    uv_rect: Rect,
+    aspect_mode: AspectMode,
+    target_aspect: f32,
+    source_aspect: f32,
+) -> Rect {
+    match aspect_mode {
+        AspectMode::Fit | AspectMode::Stretch => uv_rect,
+        AspectMode::Fill => apply_cover_crop_uv(uv_rect, target_aspect, source_aspect),
     }
 }
 
@@ -916,7 +928,7 @@ fn app_configs_equal_editable(a: &AppConfig, b: &AppConfig) -> bool {
     a.screenshot_dir == b.screenshot_dir
         && a.recording_dir == b.recording_dir
         && a.fullscreen_auto_hd == b.fullscreen_auto_hd
-        && a.aspect_fit_16_9 == b.aspect_fit_16_9
+        && a.effective_aspect_mode() == b.effective_aspect_mode()
         && a.patrol_interval_secs == b.patrol_interval_secs
         && a.alerts == b.alerts
         && normalized_camera_names(a) == normalized_camera_names(b)
@@ -2808,18 +2820,16 @@ impl CameraViewerApp {
         );
     }
 
-    fn toggle_aspect_mode(&mut self) {
-        self.app_cfg.aspect_fit_16_9 = !self.app_cfg.aspect_fit_16_9;
-        self.edit_app_cfg.aspect_fit_16_9 = self.app_cfg.aspect_fit_16_9;
+    fn set_aspect_mode(&mut self, mode: AspectMode) {
+        self.app_cfg.set_aspect_mode(mode);
+        self.edit_app_cfg.set_aspect_mode(mode);
         let _ = self.app_cfg.save();
-        self.show_toast_kind(
-            ToastKind::Info,
-            if self.app_cfg.aspect_fit_16_9 {
-                "Aspect mode: 16:9 Fit"
-            } else {
-                "Aspect mode: Fill Tile (Center-Crop)"
-            },
-        );
+        self.show_toast_kind(ToastKind::Info, format!("Aspect mode: {}", mode.label()));
+    }
+
+    fn cycle_aspect_mode(&mut self) {
+        let next = self.app_cfg.effective_aspect_mode().next();
+        self.set_aspect_mode(next);
     }
 
     fn update_pointer_tracking(&mut self, ctx: &egui::Context) {
@@ -3276,7 +3286,7 @@ impl CameraViewerApp {
             // Shared Aspect & Zen Shortcuts (A, B)
             if bare && !mods.shift {
                 if i.key_pressed(Key::A) {
-                    self.toggle_aspect_mode();
+                    self.cycle_aspect_mode();
                 } else if i.key_pressed(Key::B) {
                     self.zen_mode = !self.zen_mode;
                     if self.zen_mode {
@@ -4848,24 +4858,36 @@ impl CameraViewerApp {
                     }
 
                     if !show_aspect_capsule {
+                        let cur_aspect = self.app_cfg.effective_aspect_mode();
                         if ui
-                            .selectable_label(self.app_cfg.aspect_fit_16_9, "Aspect: 16:9 Fit (A)")
+                            .selectable_label(cur_aspect == AspectMode::Fit, "Aspect: 16:9 Fit (A)")
                             .clicked()
-                            && !self.app_cfg.aspect_fit_16_9
+                            && cur_aspect != AspectMode::Fit
                         {
                             ui.memory_mut(|mem| mem.close_popup());
-                            self.toggle_aspect_mode();
+                            self.set_aspect_mode(AspectMode::Fit);
                         }
                         if ui
                             .selectable_label(
-                                !self.app_cfg.aspect_fit_16_9,
+                                cur_aspect == AspectMode::Fill,
                                 "Aspect: Fill Tile (A)",
                             )
                             .clicked()
-                            && self.app_cfg.aspect_fit_16_9
+                            && cur_aspect != AspectMode::Fill
                         {
                             ui.memory_mut(|mem| mem.close_popup());
-                            self.toggle_aspect_mode();
+                            self.set_aspect_mode(AspectMode::Fill);
+                        }
+                        if ui
+                            .selectable_label(
+                                cur_aspect == AspectMode::Stretch,
+                                "Aspect: Stretch (A)",
+                            )
+                            .clicked()
+                            && cur_aspect != AspectMode::Stretch
+                        {
+                            ui.memory_mut(|mem| mem.close_popup());
+                            self.set_aspect_mode(AspectMode::Stretch);
                         }
                         ui.separator();
                     }
@@ -5137,32 +5159,47 @@ impl CameraViewerApp {
                     });
                 }
 
-                // Aspect Mode Segmented Capsule: [ 16:9 | Fill ]
+                // Aspect Mode Segmented Capsule: [ 16:9 | Fill | Stretch ]
                 if show_aspect_capsule {
+                    let cur_aspect = self.app_cfg.effective_aspect_mode();
                     draw_segmented_group(ui, false, |ui| {
                         if draw_segment_item(
                             ui,
                             "16:9",
-                            self.app_cfg.aspect_fit_16_9,
+                            cur_aspect == AspectMode::Fit,
                             PillAccent::Ice,
                         )
                         .on_hover_text("Undistorted 16:9 letterbox/pillarbox framing (A)")
                         .clicked()
-                            && !self.app_cfg.aspect_fit_16_9
+                            && cur_aspect != AspectMode::Fit
                         {
-                            self.toggle_aspect_mode();
+                            self.set_aspect_mode(AspectMode::Fit);
                         }
                         if draw_segment_item(
                             ui,
                             "Fill",
-                            !self.app_cfg.aspect_fit_16_9,
+                            cur_aspect == AspectMode::Fill,
                             PillAccent::Ice,
                         )
                         .on_hover_text("Aspect-preserving edge-to-edge center crop (A)")
                         .clicked()
-                            && self.app_cfg.aspect_fit_16_9
+                            && cur_aspect != AspectMode::Fill
                         {
-                            self.toggle_aspect_mode();
+                            self.set_aspect_mode(AspectMode::Fill);
+                        }
+                        if draw_segment_item(
+                            ui,
+                            "Stretch",
+                            cur_aspect == AspectMode::Stretch,
+                            PillAccent::Ice,
+                        )
+                        .on_hover_text(
+                            "Stretch camera image to fill the entire tile (no crop, no dark bars) (A)",
+                        )
+                        .clicked()
+                            && cur_aspect != AspectMode::Stretch
+                        {
+                            self.set_aspect_mode(AspectMode::Stretch);
                         }
                     });
                 }
@@ -5229,7 +5266,8 @@ impl CameraViewerApp {
                 vp.marquee_drag.is_some(),
             )
         };
-        let video_rect = compute_video_rect(rect, self.app_cfg.aspect_fit_16_9, tex_w, tex_h);
+        let aspect_mode = self.app_cfg.effective_aspect_mode();
+        let video_rect = compute_video_rect(rect, aspect_mode, tex_w, tex_h);
 
         let (live_status, live_status_label, acl_denied, last_frame_epoch_ms) = self
             .stream_mgr
@@ -5932,11 +5970,7 @@ impl CameraViewerApp {
             16.0 / 9.0
         };
         let target_aspect = rect.width().max(1.0) / rect.height().max(1.0);
-        let render_uv = if self.app_cfg.aspect_fit_16_9 {
-            uv_rect
-        } else {
-            apply_cover_crop_uv(uv_rect, target_aspect, src_aspect)
-        };
+        let render_uv = compute_render_uv(uv_rect, aspect_mode, target_aspect, src_aspect);
 
         let pulse = ((ui.input(|i| i.time) * 5.2).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
         let raw_cam_name = self.app_cfg.camera_display_name(channel);
@@ -6826,7 +6860,7 @@ impl CameraViewerApp {
                 live_tex.as_ref(),
                 live_tw,
                 live_th,
-                self.app_cfg.aspect_fit_16_9,
+                self.app_cfg.effective_aspect_mode(),
                 pip_live_status,
                 pip_hovered_pos,
                 pip_clicked_pos,
@@ -7688,7 +7722,7 @@ impl CameraViewerApp {
                                 &[
                                     (&["B"], "Borderless Zen Wall (top/bottom edge peek)"),
                                     (&["F11"], "OS Monitor Fullscreen (floating auto-hide)"),
-                                    (&["A"], "Toggle 16:9 Fit vs Center-Crop Fill"),
+                                    (&["A"], "Cycle Aspect Mode (16:9 Fit / Fill / Stretch)"),
                                     (&["C", "Ctrl+S"], "Save PNG Snapshot (+ Shutter Flash)"),
                                     (&["M"], "Toggle Patrol Mode (holds while zoomed)"),
                                     (&["Space", "K", "P"], "Pause / Resume Live or Playback"),
@@ -8129,10 +8163,29 @@ impl CameraViewerApp {
                                     ui.end_row();
 
                                     ui.label("Aspect Framing:");
-                                    ui.checkbox(
-                                        &mut self.edit_app_cfg.aspect_fit_16_9,
-                                        "Preserve full 16:9 frame inside tiles (uncheck for center-crop Fill) (A)",
-                                    );
+                                    let mut edit_aspect = self.edit_app_cfg.effective_aspect_mode();
+                                    egui::ComboBox::from_id_salt("aspect_mode_combo")
+                                        .selected_text(edit_aspect.label())
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut edit_aspect,
+                                                AspectMode::Fit,
+                                                "16:9 Fit (letterbox/pillarbox, no crop)",
+                                            );
+                                            ui.selectable_value(
+                                                &mut edit_aspect,
+                                                AspectMode::Fill,
+                                                "Fill Tile (aspect-preserving center-crop)",
+                                            );
+                                            ui.selectable_value(
+                                                &mut edit_aspect,
+                                                AspectMode::Stretch,
+                                                "Stretch to Fill (fill entire tile, no crop or dark bars)",
+                                            );
+                                        });
+                                    if edit_aspect != self.edit_app_cfg.effective_aspect_mode() {
+                                        self.edit_app_cfg.set_aspect_mode(edit_aspect);
+                                    }
                                     ui.end_row();
 
                                     ui.label("Patrol Cycle Interval (sec):");
@@ -10345,13 +10398,13 @@ fn select_top_bar_center_capsules(
     let grid_min_w = if is_fullscreen_live { 325.0 } else { 270.0 };
     let sd_hd_min_w = if is_fullscreen_live { 395.0 } else { 340.0 };
     let aspect_min_w = if in_history {
-        365.0
+        420.0
     } else if is_fullscreen_live {
-        490.0
+        545.0
     } else {
-        435.0
+        490.0
     };
-    let patrol_min_w = if is_fullscreen_live { 555.0 } else { 500.0 };
+    let patrol_min_w = if is_fullscreen_live { 610.0 } else { 555.0 };
 
     let show_grid = avail_center_w >= grid_min_w;
     let show_sd_hd = !in_history && avail_center_w >= sd_hd_min_w;
@@ -10620,13 +10673,20 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_video_rect_16_9_fit_vs_fill() {
+    fn test_compute_video_rect_16_9_fit_vs_fill_vs_stretch() {
         let wide_tile = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(400.0, 180.0));
-        // Fill mode returns exact tile rect
-        assert_eq!(compute_video_rect(wide_tile, false, 1280, 720), wide_tile);
+        // Fill and Stretch modes return exact tile rect (no letterbox/pillarbox bars)
+        assert_eq!(
+            compute_video_rect(wide_tile, AspectMode::Fill, 1280, 720),
+            wide_tile
+        );
+        assert_eq!(
+            compute_video_rect(wide_tile, AspectMode::Stretch, 1280, 720),
+            wide_tile
+        );
 
         // 16:9 Fit inside wider tile -> pillarboxed (height = 180, width = 320, centered)
-        let fit_wide = compute_video_rect(wide_tile, true, 1280, 720);
+        let fit_wide = compute_video_rect(wide_tile, AspectMode::Fit, 1280, 720);
         assert!((fit_wide.width() - 320.0).abs() < 1e-4);
         assert!((fit_wide.height() - 180.0).abs() < 1e-4);
         assert!((fit_wide.center().x - wide_tile.center().x).abs() < 1e-4);
@@ -10634,10 +10694,36 @@ mod tests {
 
         // 16:9 Fit inside taller tile -> letterboxed (width = 320, height = 180, centered)
         let tall_tile = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(320.0, 260.0));
-        let fit_tall = compute_video_rect(tall_tile, true, 0, 0);
+        let fit_tall = compute_video_rect(tall_tile, AspectMode::Fit, 0, 0);
         assert!((fit_tall.width() - 320.0).abs() < 1e-4);
         assert!((fit_tall.height() - 180.0).abs() < 1e-4);
         assert!((fit_tall.center().y - 130.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_compute_render_uv_stretch_preserves_full_frame_without_crop() {
+        let full_uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+        let src_16_9 = 16.0 / 9.0;
+
+        // Square 1:1 tile in Stretch mode keeps full uncropped UV (0..1)
+        let stretch_square = compute_render_uv(full_uv, AspectMode::Stretch, 1.0, src_16_9);
+        assert_eq!(stretch_square, full_uv);
+
+        // Ultra-wide tile in Stretch mode keeps full uncropped UV (0..1)
+        let stretch_wide = compute_render_uv(full_uv, AspectMode::Stretch, 32.0 / 9.0, src_16_9);
+        assert_eq!(stretch_wide, full_uv);
+
+        // Digital zoom sub-UV in Stretch mode is preserved verbatim (no cover-crop distortion)
+        let zoomed = Rect::from_min_max(Pos2::new(0.25, 0.25), Pos2::new(0.75, 0.75));
+        assert_eq!(
+            compute_render_uv(zoomed, AspectMode::Stretch, 1.0, src_16_9),
+            zoomed
+        );
+
+        // Fill mode still applies cover crop on mismatched aspect ratios
+        let fill_square = compute_render_uv(full_uv, AspectMode::Fill, 1.0, src_16_9);
+        assert!(fill_square.width() < 0.6);
+        assert!((fill_square.height() - 1.0).abs() < 1e-5);
     }
 
     #[test]
@@ -10960,9 +11046,9 @@ mod tests {
             select_top_bar_center_capsules(600.0, false, false),
             (true, true, true, true)
         );
-        // Drop Patrol first, then [16:9 | Fill], then [SD | HD], then [Grid | Single], preserving [Live | History]
+        // Drop Patrol first, then [16:9 | Fill | Stretch], then [SD | HD], then [Grid | Single], preserving [Live | History]
         assert_eq!(
-            select_top_bar_center_capsules(460.0, false, false),
+            select_top_bar_center_capsules(510.0, false, false),
             (true, true, true, false)
         );
         assert_eq!(
@@ -10980,7 +11066,7 @@ mod tests {
 
         // In History mode, SD/HD and Patrol are always hidden, Grid + Aspect progressively drop on narrow width
         assert_eq!(
-            select_top_bar_center_capsules(400.0, true, false),
+            select_top_bar_center_capsules(440.0, true, false),
             (true, false, true, false)
         );
         assert_eq!(

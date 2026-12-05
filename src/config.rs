@@ -645,6 +645,36 @@ impl Default for AlertConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AspectMode {
+    /// Undistorted letterbox/pillarbox framing preserving full camera image
+    Fit,
+    /// Aspect-preserving edge-to-edge center-crop ("cover")
+    #[default]
+    Fill,
+    /// Stretch camera image to fill the entire tile rectangle (no crop, no dark bars)
+    Stretch,
+}
+
+impl AspectMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Fit => Self::Fill,
+            Self::Fill => Self::Stretch,
+            Self::Stretch => Self::Fit,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "16:9 Fit",
+            Self::Fill => "Fill Tile (Center-Crop)",
+            Self::Stretch => "Stretch to Fill",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -658,6 +688,8 @@ pub struct AppConfig {
     pub connection_timeout: u64,
     pub fullscreen_auto_hd: bool,
     pub aspect_fit_16_9: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_mode: Option<AspectMode>,
     pub patrol_interval_secs: u64,
     pub camera_names: BTreeMap<usize, String>,
     pub channel_order: Vec<usize>,
@@ -700,6 +732,7 @@ impl Default for AppConfig {
             connection_timeout: 5,
             fullscreen_auto_hd: false,
             aspect_fit_16_9: false,
+            aspect_mode: None,
             patrol_interval_secs: 8,
             camera_names: BTreeMap::new(),
             channel_order: (1..=12).collect(),
@@ -2030,6 +2063,19 @@ impl AppConfig {
         write_private_file(&path, &json)
     }
 
+    pub fn effective_aspect_mode(&self) -> AspectMode {
+        self.aspect_mode.unwrap_or(if self.aspect_fit_16_9 {
+            AspectMode::Fit
+        } else {
+            AspectMode::Fill
+        })
+    }
+
+    pub fn set_aspect_mode(&mut self, mode: AspectMode) {
+        self.aspect_mode = Some(mode);
+        self.aspect_fit_16_9 = mode == AspectMode::Fit;
+    }
+
     pub fn normalize_channels(&mut self) {
         let n = self.num_cameras.clamp(1, 32);
         self.num_cameras = n;
@@ -3029,5 +3075,33 @@ mod tests {
         assert_eq!(reloaded.layout_mode, "auto");
         assert_eq!(reloaded.saved_views[0].layout_mode, "auto");
         assert_eq!(reloaded.active_layout_spec().id, "auto");
+    }
+
+    #[test]
+    fn test_aspect_mode_cycle_and_legacy_config_compatibility() {
+        assert_eq!(AspectMode::Fit.next(), AspectMode::Fill);
+        assert_eq!(AspectMode::Fill.next(), AspectMode::Stretch);
+        assert_eq!(AspectMode::Stretch.next(), AspectMode::Fit);
+
+        // Default config uses Fill
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.effective_aspect_mode(), AspectMode::Fill);
+
+        // Legacy JSON with only aspect_fit_16_9 = true maps to Fit
+        let legacy_fit: AppConfig = serde_json::from_str(r#"{"aspect_fit_16_9": true}"#).unwrap();
+        assert_eq!(legacy_fit.effective_aspect_mode(), AspectMode::Fit);
+
+        // Legacy JSON with only aspect_fit_16_9 = false maps to Fill
+        let legacy_fill: AppConfig =
+            serde_json::from_str(r#"{"aspect_fit_16_9": false}"#).unwrap();
+        assert_eq!(legacy_fill.effective_aspect_mode(), AspectMode::Fill);
+
+        // Setting Stretch persists through JSON roundtrip and keeps legacy bool false
+        cfg.set_aspect_mode(AspectMode::Stretch);
+        assert!(!cfg.aspect_fit_16_9);
+        assert_eq!(cfg.effective_aspect_mode(), AspectMode::Stretch);
+        let json = serde_json::to_string(&cfg).unwrap();
+        let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded.effective_aspect_mode(), AspectMode::Stretch);
     }
 }
