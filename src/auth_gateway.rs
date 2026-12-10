@@ -2251,6 +2251,36 @@ mod tests {
     };
 
     #[test]
+    fn kat_md5_upper_hex_and_digest_variants() {
+        use crate::auth_gateway::digest::md5_upper_hex;
+        // RFC 1321 A.5 "abc", upper-case hex.
+        assert_eq!(md5_upper_hex(b"abc"), "900150983CD24FB0D6963F7D28E17F72");
+        // Dahua RPC2 login HA1 input (nvr_api.rs global.login).
+        assert_eq!(md5_upper_hex(b"admin:Login to NVR4:secret99"), "D3D882771DF8455350C75454248138EE");
+        // Responses pinned with the pre-upgrade code; cross-checked with Python hashlib.
+        let cases = [
+            ("Digest realm=\"Dahua\", nonce=\"abc12345\", qop=\"auth\", algorithm=MD5-sess", "2136957b64ffac2ee1ba31241649e1b2"),
+            ("Digest realm=\"NVR\", nonce=\"n1\", qop=\"auth\", algorithm=SHA-256-sess", "54ffdd33e2cab717df01adf6d04918b7c16e2b6e44c242814832fe2e026e6ed9"),
+            ("Digest realm=\"NVR\", nonce=\"aa11bb22\"", "f9366132209c64e566323bac206300cc"),
+            ("Digest realm=\"NVR\", nonce=\"aa11bb22\", algorithm=SHA-256", "328475c589689f5718b7c3845ac37e254e8f1cf4447247890d0aff21e1ea7f99"),
+        ];
+        for (hdr, want) in cases {
+            let (ch, _) = parse_www_authenticate_headers(&[("WWW-Authenticate".to_string(), hdr.to_string())]);
+            let ch = ch.expect("digest challenge");
+            let got = compute_digest_response(
+                &ch,
+                "admin",
+                "secret",
+                "DESCRIBE",
+                "rtsp://127.0.0.1:554/cam/realmonitor?channel=1&subtype=1",
+                1,
+                "deadbeefcafebabe",
+            );
+            assert_eq!(got, want, "{}", hdr);
+        }
+    }
+
+    #[test]
     fn test_digest_rfc2617_md5_and_rfc7616_sha256_vectors() {
         // RFC 2617 Section 3.5 standard MD5 qop=auth test vector
         let headers = vec![(
