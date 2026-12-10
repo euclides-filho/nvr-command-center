@@ -5,8 +5,7 @@ use hmac::{Hmac, Mac};
 use md5::Md5;
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader as XmlReader;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::Rng;
 use sha1::Digest;
 use sha2::Sha256;
 use std::{
@@ -480,7 +479,7 @@ fn is_tcp_established(stream: &tokio::net::TcpStream) -> bool {
 }
 
 fn os_rand_u32() -> u32 {
-    OsRng.next_u32()
+    rand::random::<u32>()
 }
 
 fn compute_config_digest(
@@ -1496,7 +1495,7 @@ async fn try_profile_handshake(
         .map_err(|e| e.to_string())?;
 
     let mut cid = [0u8; 8];
-    OsRng.fill_bytes(&mut cid);
+    rand::rng().fill_bytes(&mut cid);
     let key = get_key(username, password, &randsalt);
     let nonce = os_rand_u32() & 0x7FFF_FFFF;
     let nonce_str = nonce.to_string();
