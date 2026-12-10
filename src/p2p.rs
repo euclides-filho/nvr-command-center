@@ -1,7 +1,7 @@
 use aes::Aes256;
 use base64::Engine;
 use cipher::{KeyIvInit, StreamCipher};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use md5::Md5;
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader as XmlReader;
@@ -1320,7 +1320,17 @@ fn get_enc(key: &[u8], nonce: u32, data: &str) -> String {
 }
 
 fn get_auth(username: &str, key: &[u8], nonce: &str, randsalt: &str, payload: &str) -> String {
-    let curdate = chrono::Utc::now().timestamp();
+    get_auth_at(username, key, nonce, randsalt, payload, chrono::Utc::now().timestamp())
+}
+
+fn get_auth_at(
+    username: &str,
+    key: &[u8],
+    nonce: &str,
+    randsalt: &str,
+    payload: &str,
+    curdate: i64,
+) -> String {
     let message = format!("{}{}{}", nonce, curdate, payload);
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC key");
     mac.update(message.as_bytes());
@@ -2659,6 +2669,148 @@ async fn dh_reader(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hx(s: &str) -> Vec<u8> {
+        let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn to_hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{:02x}", x)).collect()
+    }
+
+    // Known-answer tests pinned before the RustCrypto 0.11 upgrade. Expected values were computed
+    // with the pre-upgrade code and cross-checked against Python hashlib/hmac and OpenSSL aes-256-ofb.
+
+    #[test]
+    fn kat_aes256_ofb_nist_sp800_38a_f45() {
+        // NIST SP 800-38A Appendix F.4.5 OFB-AES256.Encrypt (4 blocks, multi-block).
+        let key: [u8; 32] =
+            hx("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4").try_into().unwrap();
+        let iv: [u8; 16] = hx("000102030405060708090a0b0c0d0e0f").try_into().unwrap();
+        let pt = hx("6bc1bee22e409f96e93d7e117393172a ae2d8a571e03ac9c9eb76fac45af8e51
+                     30c81c46a35ce411e5fbc1191a0a52ef f69f2445df4f9b17ad2b417be66c3710");
+        let ct = hx("dc7e84bfda79164b7ecd8486985d3860 4febdc6740d20b3ac88f6ad82a4fb08d
+                     71ab47a086e86eedf39d1c5bba97c408 0126141d67f37be8538f5a8be740e484");
+        let mut buf = pt.clone();
+        Aes256Ofb::new((&key).into(), (&iv).into()).apply_keystream(&mut buf);
+        assert_eq!(buf, ct);
+        // Decrypt (OFB is symmetric) restores the plaintext.
+        Aes256Ofb::new((&key).into(), (&iv).into()).apply_keystream(&mut buf);
+        assert_eq!(buf, pt);
+        // Non-block-aligned prefix (37 bytes) must equal the prefix of the full keystream output.
+        let mut partial = pt[..37].to_vec();
+        Aes256Ofb::new((&key).into(), (&iv).into()).apply_keystream(&mut partial);
+        assert_eq!(partial, ct[..37]);
+    }
+
+    #[test]
+    fn kat_get_device_randsalt_aes256_ofb_decrypt() {
+        // 38-byte ciphertext: multi-block and not block-aligned.
+        let info_b64 = "sLwaldsaWSUSO6lxkXgHG/nQ4R/5O/vE1qMKKL/lbvEM7dA0bQ==";
+        assert_eq!(get_device_randsalt(info_b64), "Rs4lt-0xDEADbeef");
+        assert_eq!(get_device_randsalt(""), "");
+        assert_eq!(get_device_randsalt("not base64!"), "");
+    }
+
+    #[test]
+    fn kat_md5_and_get_key() {
+        // RFC 1321 A.5 test suite: MD5("abc").
+        assert_eq!(to_hex(&Md5::digest(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        let k = get_key("admin", "P@ssw0rd!", "a1b2c3d4e5");
+        assert_eq!(k.as_slice(), b"0DD02E5ADE0090F61259FDE5187A394A");
+    }
+
+    #[test]
+    fn kat_pbkdf2_rfc6070_sha1_and_rfc7914_sha256() {
+        // RFC 6070 PBKDF2-HMAC-SHA1 vectors.
+        let cases: &[(&[u8], &[u8], u32, &str)] = &[
+            (b"password", b"salt", 1, "0c60c80f961f0e71f3a9b524af6012062fe037a6"),
+            (b"password", b"salt", 2, "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"),
+            (b"password", b"salt", 4096, "4b007901b765489abead49d926f721d065a429c1"),
+            (
+                b"passwordPASSWORDpassword",
+                b"saltSALTsaltSALTsaltSALTsaltSALTsalt",
+                4096,
+                "3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038",
+            ),
+        ];
+        for (pw, salt, iters, want) in cases {
+            let mut out = vec![0u8; want.len() / 2];
+            pbkdf2::pbkdf2_hmac::<sha1::Sha1>(pw, salt, *iters, &mut out);
+            assert_eq!(to_hex(&out), *want);
+        }
+        // RFC 7914 Section 11 PBKDF2-HMAC-SHA256 vector.
+        let mut out = [0u8; 64];
+        pbkdf2::pbkdf2_hmac::<Sha256>(b"passwd", b"salt", 1, &mut out);
+        assert_eq!(
+            to_hex(&out),
+            "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc\
+             49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"
+        );
+        // The exact derivation get_enc performs (HMAC-SHA256, 20000 iterations, 32-byte key).
+        let k = get_key("admin", "P@ssw0rd!", "a1b2c3d4e5");
+        let mut dk = [0u8; 32];
+        pbkdf2::pbkdf2_hmac::<Sha256>(&k, b"1234567", 20000, &mut dk);
+        assert_eq!(to_hex(&dk), "8480c8e7baf6a2c52effdb11d3216b766003a47162cc4e342ce7a8c6f667fa4a");
+    }
+
+    #[test]
+    fn kat_get_enc_pbkdf2_aes256_ofb() {
+        let k = get_key("admin", "P@ssw0rd!", "a1b2c3d4e5");
+        // 15 bytes: shorter than one block.
+        assert_eq!(get_enc(&k, 1234567, "127.0.0.1:54321"), "YMOCBuLt/3IDtbK/EB7m");
+        // 49 bytes: multi-block and not block-aligned.
+        assert_eq!(
+            get_enc(&k, 2147483647, "127.0.0.1:54321|0123456789abcdef0123456789abcdef!"),
+            "YsEBK9CB9xrMju6ohZqA+qsQgZQC+OpbadSHzPos6WtdAF8RpVvB851INyNSVoLa6A=="
+        );
+    }
+
+    #[test]
+    fn kat_hmac_sha256_rfc4231_and_get_auth() {
+        // RFC 4231 test cases 1, 2 and 6 (key longer than the block size).
+        let cases: &[(Vec<u8>, &[u8], &str)] = &[
+            (vec![0x0b; 20], b"Hi There", "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"),
+            (b"Jefe".to_vec(), b"what do ya want for nothing?", "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"),
+            (
+                vec![0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First",
+                "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+            ),
+        ];
+        for (key, data, want) in cases {
+            let mut mac = HmacSha256::new_from_slice(key).unwrap();
+            mac.update(data);
+            assert_eq!(to_hex(&mac.finalize().into_bytes()), *want);
+        }
+        let k = get_key("admin", "P@ssw0rd!", "a1b2c3d4e5");
+        assert_eq!(
+            get_auth_at("admin", &k, "1234567", "a1b2c3d4e5", "payload<&>", 1765000000),
+            "<CreateDate>1765000000</CreateDate><DevAuth>CUBxMe7UzVjisxh3S3oXoaq3wnptIwwbtUfKtuWtYFE=</DevAuth><Nonce>1234567</Nonce><RandSalt>a1b2c3d4e5</RandSalt><UserName>admin</UserName>"
+        );
+        assert_eq!(
+            get_auth_at("admin", &k, "99", "", "", 1765000000),
+            "<CreateDate>1765000000</CreateDate><DevAuth>hJ4KK5aq7ATd6nK/TngbCK0q/J7CyovH9plh+yvmy7Y=</DevAuth><Nonce>99</Nonce><UserName>admin</UserName>"
+        );
+    }
+
+    #[test]
+    fn kat_sha1_sha256_and_config_digest() {
+        // FIPS 180-2 "abc" vectors.
+        assert_eq!(to_hex(&sha1::Sha1::digest(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            to_hex(&Sha256::digest(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            to_hex(&compute_config_digest("ABC123DEF456", "admin", "P@ssw0rd!", 554, 80)),
+            "20bc307f14151e0e7906d28299e2ae4a46cf7bbcd17417ac0c1342c41bb18220"
+        );
+    }
 
     #[test]
     fn test_ptcp_payload_rejects_truncated_datagram() {
