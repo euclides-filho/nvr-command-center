@@ -5,8 +5,7 @@ use hmac::{Hmac, Mac};
 use md5::Md5;
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader as XmlReader;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::Rng;
 use sha1::Digest;
 use sha2::Sha256;
 use std::{
@@ -479,8 +478,8 @@ fn is_tcp_established(stream: &tokio::net::TcpStream) -> bool {
     rc == 0 && info.tcpi_state == 1
 }
 
-fn os_rand_u32() -> u32 {
-    OsRng.next_u32()
+fn csprng_u32() -> u32 {
+    rand::random::<u32>()
 }
 
 fn compute_config_digest(
@@ -1234,7 +1233,7 @@ fn allocate_unique_realm_id(
     conn_channels: &Mutex<HashMap<u32, oneshot::Sender<bool>>>,
 ) -> u32 {
     loop {
-        let candidate = os_rand_u32();
+        let candidate = csprng_u32();
         if candidate == 0 {
             continue;
         }
@@ -1496,9 +1495,9 @@ async fn try_profile_handshake(
         .map_err(|e| e.to_string())?;
 
     let mut cid = [0u8; 8];
-    OsRng.fill_bytes(&mut cid);
+    rand::rng().fill_bytes(&mut cid);
     let key = get_key(username, password, &randsalt);
-    let nonce = os_rand_u32() & 0x7FFF_FFFF;
+    let nonce = csprng_u32() & 0x7FFF_FFFF;
     let nonce_str = nonce.to_string();
     let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
     let raw_laddr = format!("127.0.0.1:{}", local_port);
@@ -1725,8 +1724,8 @@ async fn dh_request(
     };
     let body = body.unwrap_or("");
 
-    // OS CSPRNG nonce (signed i32 like the official InstaOn clients; SmartPSS-style profiles stay positive)
-    let nonce_raw = os_rand_u32();
+    // CSPRNG nonce (OS-seeded ThreadRng; signed i32 like the official InstaOn clients; SmartPSS-style profiles stay positive)
+    let nonce_raw = csprng_u32();
     let nonce_str = if profile.app_header_order {
         (nonce_raw as i32).to_string()
     } else {

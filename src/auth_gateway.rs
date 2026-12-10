@@ -30,7 +30,7 @@ const MAX_IN_FLIGHT_REQUESTS: usize = 16;
 pub mod digest {
     use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
     use md5::{Digest as _, Md5};
-    use rand::{rngs::OsRng, RngCore};
+    use rand::Rng;
     use sha2::Sha256;
     use zeroize::Zeroizing;
 
@@ -129,10 +129,10 @@ pub mod digest {
         out
     }
 
-    /// Generates 16 random bytes (128 bits) from OS CSPRNG formatted as 32 lowercase hex chars.
+    /// Generates 16 random bytes (128 bits) from the OS-seeded thread-local CSPRNG (`rand::rng()`), formatted as 32 lowercase hex chars.
     pub fn generate_random_hex_16() -> String {
         let mut bytes = [0u8; 16];
-        OsRng.fill_bytes(&mut bytes);
+        rand::rng().fill_bytes(&mut bytes);
         hex_lower(&bytes)
     }
 
@@ -2230,6 +2230,21 @@ async fn read_next_rtsp_only<R: tokio::io::AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_base64_standard_padded_alphabet_is_pinned() {
+        use base64::Engine as _;
+        // Bytes chosen to hit both "+" and "/" (STANDARD, not URL_SAFE) and one "=" pad (padded, not NO_PAD).
+        let raw = [0xfbu8, 0xff, 0xfe, 0x01];
+        let enc = base64::engine::general_purpose::STANDARD.encode(raw);
+        assert_eq!(enc, "+//+AQ==");
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(&enc).unwrap(), raw);
+        assert_eq!(
+            crate::auth_gateway::digest::build_basic_authorization("Aladdin", "opensesame"),
+            "Basic QWxhZGRpbjpvcGVuc2VzYW1l"
+        );
+    }
+
     use crate::auth_gateway::digest::{
         build_digest_authorization, compute_digest_response, escape_quoted_header_val,
         parse_www_authenticate_headers, sanitize_header_token, DigestAlgorithm,
