@@ -3696,7 +3696,7 @@ fn parse_hikvision_search_xml(
                 if depth > MAX_ISAPI_XML_DEPTH {
                     return Err("Hikvision ISAPI XML exceeded maximum depth of 24".to_string());
                 }
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                let local = e.local_name().as_ref().to_string();
                 if local.eq_ignore_ascii_case("searchMatchItem") {
                     in_match_item = true;
                     item_start_ms = None;
@@ -3714,17 +3714,14 @@ fn parse_hikvision_search_xml(
                 }
             }
             Event::Text(t) => {
-                let s = std::str::from_utf8(t.as_ref())
-                    .map_err(|_| "Non-UTF8 text in Hikvision ISAPI XML".to_string())?;
-                current_text.push_str(s);
+                // quick-xml 0.42 events are already validated UTF-8 `str`.
+                current_text.push_str(&t);
             }
             Event::CData(c) => {
-                let s = std::str::from_utf8(c.as_ref())
-                    .map_err(|_| "Non-UTF8 CDATA in Hikvision ISAPI XML".to_string())?;
-                current_text.push_str(s);
+                current_text.push_str(&c);
             }
             Event::GeneralRef(r) => {
-                let ch = resolve_safe_xml_general_ref(r.as_ref())?;
+                let ch = resolve_safe_xml_general_ref(r.as_bytes())?;
                 current_text.push(ch);
             }
             Event::End(_) => {
@@ -3811,7 +3808,7 @@ fn parse_hikvision_daily_distribution_xml(xml: &str) -> Result<Vec<u32>, String>
                 if depth > MAX_ISAPI_XML_DEPTH {
                     return Err("ISAPI XML exceeded maximum depth of 24".to_string());
                 }
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                let local = e.local_name().as_ref().to_string();
                 if local.eq_ignore_ascii_case("day") {
                     in_day = true;
                     day_num = None;
@@ -3821,12 +3818,10 @@ fn parse_hikvision_daily_distribution_xml(xml: &str) -> Result<Vec<u32>, String>
                 tag_stack.push(local);
             }
             Event::Text(t) => {
-                if let Ok(s) = std::str::from_utf8(t.as_ref()) {
-                    current_text.push_str(s);
-                }
+                current_text.push_str(&t);
             }
             Event::GeneralRef(r) => {
-                let ch = resolve_safe_xml_general_ref(r.as_ref())?;
+                let ch = resolve_safe_xml_general_ref(r.as_bytes())?;
                 current_text.push(ch);
             }
             Event::End(_) => {
