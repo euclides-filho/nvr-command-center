@@ -1645,21 +1645,20 @@ impl DHResponse {
                     if stack.len() >= 16 {
                         break;
                     }
-                    let local = e.local_name();
-                    stack.push(String::from_utf8_lossy(local.as_ref()).into_owned());
+                    stack.push(e.local_name().as_ref().to_string());
                 }
                 Ok(XmlEvent::End(_)) => {
                     let _ = stack.pop();
                 }
                 Ok(XmlEvent::Text(e)) => {
                     if !stack.is_empty() && tree.len() < 128 {
-                        if let Ok(decoded) = e.decode() {
-                            let val = quick_xml::escape::unescape(&decoded)
-                                .map(|c| c.into_owned())
-                                .unwrap_or_else(|_| decoded.into_owned());
-                            if val.len() <= 8192 {
-                                tree.insert(stack.join("/"), val);
-                            }
+                        // quick-xml 0.42: text is already a UTF-8 `str` (no decode()).
+                        let decoded: &str = &e;
+                        let val = quick_xml::escape::unescape(decoded)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| decoded.to_owned());
+                        if val.len() <= 8192 {
+                            tree.insert(stack.join("/"), val);
                         }
                     }
                 }
