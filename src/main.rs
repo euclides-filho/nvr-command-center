@@ -131,3 +131,48 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| Ok(Box::new(CameraViewerApp::new(cc, env_path, env_cfg)))),
     )
 }
+
+#[cfg(test)]
+mod asset_png_tests {
+    use super::load_app_icon;
+
+    /// FNV-1a 64-bit over decoded RGBA bytes: a deterministic fingerprint of decoder output.
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        bytes
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+    }
+
+    /// Every PNG in assets/ must decode with the pinned image crate to the recorded
+    /// dimensions and pixel fingerprint. A PNG with no recorded entry fails the test.
+    #[test]
+    fn asset_pngs_decode_to_recorded_dimensions() {
+        // (file, width, height, fnv1a64 of RGBA8 bytes) recorded from image 0.25.5.
+        const EXPECTED: &[(&str, u32, u32, u64)] = &[("icon.png", 256, 256, 9318062744770938987)];
+        let mut checked = 0;
+        for entry in std::fs::read_dir("assets").expect("assets/ is readable") {
+            let path = entry.expect("readable dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("png") {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).expect("utf-8 name").to_string();
+            let bytes = std::fs::read(&path).expect("readable png");
+            let rgba = image::load_from_memory(&bytes)
+                .unwrap_or_else(|e| panic!("{name} failed to decode: {e}"))
+                .into_rgba8();
+            let (w, h) = rgba.dimensions();
+            let &(_, ew, eh, efp) = EXPECTED
+                .iter()
+                .find(|(n, ..)| *n == name)
+                .unwrap_or_else(|| panic!("no recorded dimensions for assets/{name}"));
+            assert_eq!((w, h), (ew, eh), "assets/{name} dimensions");
+            assert_eq!(fnv1a64(rgba.as_raw()), efp, "assets/{name} pixel fingerprint");
+            checked += 1;
+        }
+        assert_eq!(checked, EXPECTED.len(), "every recorded asset PNG must exist in assets/");
+
+        let icon = load_app_icon().expect("embedded app icon decodes");
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
+}
