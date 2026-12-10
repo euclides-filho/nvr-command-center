@@ -129,7 +129,7 @@ pub mod digest {
         out
     }
 
-    /// Generates 16 random bytes (128 bits) from OS CSPRNG formatted as 32 lowercase hex chars.
+    /// Generates 16 random bytes (128 bits) from the OS-seeded thread-local CSPRNG (`rand::rng()`), formatted as 32 lowercase hex chars.
     pub fn generate_random_hex_16() -> String {
         let mut bytes = [0u8; 16];
         rand::rng().fill_bytes(&mut bytes);
