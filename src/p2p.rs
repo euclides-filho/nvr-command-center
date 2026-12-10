@@ -1,7 +1,7 @@
 use aes::Aes256;
 use base64::Engine;
 use cipher::{KeyIvInit, StreamCipher};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use md5::Md5;
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader as XmlReader;
