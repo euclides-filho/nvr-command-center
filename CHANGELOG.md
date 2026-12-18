@@ -2,6 +2,16 @@
 
 All notable changes to **NVR Command Center** are documented in this file.
 
+## [3.1.0] - 2026-12-18
+
+### Added
+- **14 Grid Layout Presets, Custom Grid Editor, Drag-and-Drop & Saved Views (`src/config.rs`, `src/app.rs`, `src/stream.rs`):** Contributed by **Euclides Filho ([@euclides-filho](https://github.com/euclides-filho))**. Unlocks 14 preset layouts, a custom grid editor modal with overlap/gap validation, drag-and-drop channel arrangement, saved views, and automatic `background_eco` throttling for hidden cameras (`set_visible_channels`).
+- **Top-Bar Support Pill (`src/app.rs`):** Added a compact **Coffee** pill beside **Patrol** in the command bar for quick access to **Buy Me a Coffee** and **GitHub Sponsors**.
+
+### Fixed & Upgraded
+- **Dahua Playback Digest Race & MP4 -> RTSP Fallback (`src/nvr_api.rs`, `src/playback.rs`):** Contributed by **Euclides Filho ([@euclides-filho](https://github.com/euclides-filho))**. Holds `cold_guard` until Digest challenge caching finishes and exits early into `SwitchToRtspFallback` when `loadfile.cgi` serves non-DHAV MP4 containers.
+- **Dependencies, CI & Pinned Known-Answer Tests (`Cargo.toml`, `.github/workflows/snap.yml`, `src/auth_gateway.rs`, `src/p2p.rs`, `src/main.rs`):** Contributed by **Euclides Filho ([@euclides-filho](https://github.com/euclides-filho))**. Upgraded `rand` (`0.10`), `base64` (`0.23`), `quick-xml` (`0.42`), RustCrypto (`digest 0.11` / `cipher 0.5`), `image` (`0.25.10`), `chrono` (`0.4.46`), and `actions/checkout@v7` with pinned pre-upgrade crypto, Base64, and icon pixel fingerprint tests.
+
 ## [3.0.2] - 2026-11-21
 
 ### Added

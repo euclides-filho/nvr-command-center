@@ -4795,6 +4795,91 @@ impl CameraViewerApp {
                     self.toggle_patrol_mode();
                 }
 
+                if show_patrol_pill {
+                    let coffee_popup_id = ui.make_persistent_id("obsidian_coffee_support_popup");
+                    let coffee_open = ui.memory(|m| m.is_popup_open(coffee_popup_id));
+                    let (coffee_rect, coffee_resp) =
+                        ui.allocate_exact_size(Vec2::new(28.0, 26.0), Sense::click());
+                    if coffee_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    {
+                        let p = ui.painter();
+                        let (acc_fill, acc_stroke, acc_fg) = PillAccent::Amber.colors();
+                        let active = coffee_open || coffee_resp.hovered();
+                        let fill = if coffee_open {
+                            acc_fill
+                        } else if coffee_resp.hovered() {
+                            ZINC_HOVER
+                        } else {
+                            ZINC_ELEVATED
+                        };
+                        let stroke_col = if active { acc_stroke } else { hairline_stroke() };
+                        let icon_col = if active { acc_fg } else { STATUS_AMBER };
+                        p.rect_filled(coffee_rect, Rounding::same(7.0), fill);
+                        p.rect_stroke(coffee_rect, Rounding::same(7.0), Stroke::new(1.0_f32, stroke_col));
+
+                        // Vector coffee cup + handle + saucer + 2 steam wisps
+                        let c = coffee_rect.center();
+                        let cup_rect = Rect::from_min_max(
+                            Pos2::new(c.x - 5.5, c.y - 1.5),
+                            Pos2::new(c.x + 3.5, c.y + 5.5),
+                        );
+                        p.rect_stroke(cup_rect, Rounding { nw: 1.0, ne: 1.0, sw: 3.0, se: 3.0 }, Stroke::new(1.3_f32, icon_col));
+                        // Handle on right
+                        let handle_rect = Rect::from_min_max(
+                            Pos2::new(c.x + 3.5, c.y - 0.5),
+                            Pos2::new(c.x + 6.2, c.y + 3.5),
+                        );
+                        p.rect_stroke(handle_rect, Rounding { nw: 0.0, ne: 2.0, sw: 0.0, se: 2.0 }, Stroke::new(1.2_f32, icon_col));
+                        // Saucer line
+                        p.line_segment(
+                            [Pos2::new(c.x - 6.5, c.y + 7.2), Pos2::new(c.x + 4.5, c.y + 7.2)],
+                            Stroke::new(1.2_f32, icon_col),
+                        );
+                        // Two steam wisps
+                        for dx in [-2.8_f32, 0.8_f32] {
+                            p.line_segment(
+                                [Pos2::new(c.x + dx, c.y - 3.2), Pos2::new(c.x + dx + 0.8, c.y - 6.2)],
+                                Stroke::new(1.1_f32, icon_col),
+                            );
+                        }
+                    }
+                    if coffee_resp.clicked() {
+                        ui.memory_mut(|mem| mem.toggle_popup(coffee_popup_id));
+                    }
+                    egui::popup_below_widget(
+                        ui,
+                        coffee_popup_id,
+                        &coffee_resp,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.set_min_width(180.0);
+                            if ui
+                                .button("Buy Me a Coffee")
+                                .on_hover_text(BUY_ME_A_COFFEE_URL)
+                                .clicked()
+                            {
+                                ui.memory_mut(|mem| mem.close_popup());
+                                self.os_fullscreen = false;
+                                self.show_toast("Opening Buy Me a Coffee...");
+                                open_url(ui.ctx(), BUY_ME_A_COFFEE_URL);
+                            }
+                            if ui
+                                .button("GitHub Sponsors")
+                                .on_hover_text(GITHUB_SPONSORS_URL)
+                                .clicked()
+                            {
+                                ui.memory_mut(|mem| mem.close_popup());
+                                self.os_fullscreen = false;
+                                self.show_toast("Opening GitHub Sponsors...");
+                                open_url(ui.ctx(), GITHUB_SPONSORS_URL);
+                            }
+                        },
+                    );
+                    coffee_resp.on_hover_text("Support NVR Command Center (Buy Me a Coffee / GitHub Sponsors)");
+                }
+
                 self.last_center_width = ui.min_rect().width();
             },
         );
