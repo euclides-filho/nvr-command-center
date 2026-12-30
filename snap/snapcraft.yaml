@@ -129,6 +129,7 @@ parts:
       - libxinerama1
       - libxkbcommon0
       - libxkbcommon-x11-0
+      - xkb-data
       - libwayland-client0
       - libwayland-cursor0
       - libwayland-egl1
@@ -145,6 +146,19 @@ parts:
       #!/bin/sh
       export PATH="$SNAP/usr/bin:$SNAP/bin:$PATH"
       export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$SNAP/usr/lib/x86_64-linux-gnu:$SNAP/lib/x86_64-linux-gnu:$SNAP/usr/lib/x86_64-linux-gnu/pulseaudio:$SNAP/usr/lib/x86_64-linux-gnu/blas:$SNAP/usr/lib/x86_64-linux-gnu/lapack"
+      if [ -d "$SNAP/usr/share/X11/xkb" ]; then
+        export XKB_CONFIG_ROOT="${XKB_CONFIG_ROOT:-$SNAP/usr/share/X11/xkb}"
+      fi
+      # Inside strict snaps, XDG_RUNTIME_DIR is /run/user/<uid>/snap.<name>, while the
+      # Wayland socket lives one level up in /run/user/<uid>/<WAYLAND_DISPLAY>.
+      if [ -n "${WAYLAND_DISPLAY:-}" ] && [ "${WAYLAND_DISPLAY#/}" = "$WAYLAND_DISPLAY" ] && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+        if [ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then
+          _host_runtime_dir="$(dirname "$XDG_RUNTIME_DIR")"
+          if [ -S "$_host_runtime_dir/$WAYLAND_DISPLAY" ]; then
+            export WAYLAND_DISPLAY="$_host_runtime_dir/$WAYLAND_DISPLAY"
+          fi
+        fi
+      fi
       exec "$SNAP/bin/rtsp-camera-viewer" "$@"
       EOF
       chmod 0755 "$CRAFT_PART_INSTALL/bin/rtsp-viewer-launch"

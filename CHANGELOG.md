@@ -2,6 +2,13 @@
 
 All notable changes to **NVR Command Center** are documented in this file.
 
+## [3.1.1] - 2026-12-30
+
+### Fixed
+- **Snap Launch Failure on Wayland & X11 (`snap/snapcraft.yaml`, `.github/workflows/snap.yml`):** Fixes [#2](https://github.com/pulkitmundra/nvr-command-center/issues/2) (root-caused by **@kamekode**).
+  - Bundled `xkb-data` (`/usr/share/X11/xkb`) into the `core24` Snap and exported `XKB_CONFIG_ROOT="$SNAP/usr/share/X11/xkb"` in `bin/rtsp-viewer-launch`, eliminating the `XKBNotFound` panic on both Wayland and X11 sessions.
+  - Resolved relative `WAYLAND_DISPLAY` sockets (e.g. `wayland-0`) against the host runtime directory (`dirname "$XDG_RUNTIME_DIR"`) when running under Snap strict confinement (`/run/user/<uid>/snap.nvr-command-center`), eliminating `WaylandError(Connection(NoCompositor))`.
+
 ## [3.1.0] - 2026-12-18
 
 ### Added
