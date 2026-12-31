@@ -2,15 +2,8 @@ name: Build and Publish Snap
 
 on:
   push:
-    branches:
-      - main
     tags:
       - "v*"
-    paths-ignore:
-      - "README.md"
-      - "CHANGELOG.md"
-      - "LICENSE"
-      - ".github/FUNDING.yml"
   workflow_dispatch:
     inputs:
       channel:
