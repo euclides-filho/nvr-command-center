@@ -2,6 +2,12 @@
 
 All notable changes to **NVR Command Center** are documented in this file.
 
+## [3.1.2] - 2026-12-31
+
+### Fixed
+- **Snap Camera Connections Blocked by AppArmor (`src/auth_gateway.rs`, `src/p2p.rs`):** Under strict Snap confinement, reading `/proc/<pid>/net/tcp` and `/proc/<pid>/net/tcp6` returns `EACCES` without manual `network-observe`, causing both `AuthGateway` and `P2PTunnelManager` to fail closed and reject every local `ffmpeg`/`ffprobe` stream. Both helpers now distinguish `PermissionDenied` from `NotFound` and allow loopback only when `SNAP` is set and both `/proc/net/tcp*` reads return `PermissionDenied` (keeping `AuthGateway`'s 1-time 128-bit `OsRng` token check and strict fail-closed UID verification everywhere else).
+- **Welcome Modal Version (`src/app.rs`):** Driven from `CARGO_PKG_VERSION` instead of hardcoded `v3.0`.
+
 ## [3.1.1] - 2026-12-30
 
 ### Fixed

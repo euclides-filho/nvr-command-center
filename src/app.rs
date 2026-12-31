@@ -6946,7 +6946,10 @@ impl CameraViewerApp {
                     ui.vertical_centered(|ui| {
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("Welcome to NVR Command Center v3.0")
+                            RichText::new(format!(
+                                "Welcome to NVR Command Center v{}",
+                                env!("CARGO_PKG_VERSION")
+                            ))
                                 .size(19.0)
                                 .strong()
                                 .color(TEXT_PRIMARY),
