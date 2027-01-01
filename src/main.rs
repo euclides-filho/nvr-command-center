@@ -2,6 +2,8 @@ mod alerts;
 mod app;
 mod auth_gateway;
 mod config;
+mod home_security;
+mod home_security_ui;
 mod nvr_api;
 mod p2p;
 mod playback;

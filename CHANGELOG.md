@@ -2,6 +2,11 @@
 
 All notable changes to **NVR Command Center** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Home-security notifications in the alert panel (`src/home_security.rs`, `src/home_security_ui.rs`):** With `HOME_SECURITY_URL` and `HOME_SECURITY_TOKEN_FILE` set (or filled in under Settings > Alerts & Audio), the right-side drawer lists the console's notifications in Portuguese, with pictures, level colours, type filters, pinned unseen red alerts and a visible connection state. Tile highlight, toast, desktop notification and sound fire for new notifications only. The NVR's own event stream is off in this mode unless re-enabled in Settings. Without these settings nothing changes. Adds the `jpeg` feature of `image`.
+
 ## [3.0.2] - 2026-11-21
 
 ### Added

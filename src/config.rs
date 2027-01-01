@@ -618,6 +618,8 @@ pub struct AlertConfig {
     pub tile_highlight_secs: u64,
     pub desktop_notifications: bool,
     pub show_toasts: bool,
+    /// Keep the NVR's own event stream on while home-security notifications are configured.
+    pub nvr_events_with_home_security: bool,
 }
 
 impl Default for AlertConfig {
@@ -641,6 +643,7 @@ impl Default for AlertConfig {
             tile_highlight_secs: 12,
             desktop_notifications: true,
             show_toasts: true,
+            nvr_events_with_home_security: false,
         }
     }
 }
@@ -697,6 +700,10 @@ pub struct AppConfig {
     pub saved_views: Vec<SavedView>,
     pub active_view: Option<String>,
     pub alerts: AlertConfig,
+    /// Alert drawer state, remembered only while home-security is configured.
+    pub alert_panel_open: Option<bool>,
+    /// "Mark all as seen" watermark: home-security items up to this epoch are not pinned.
+    pub home_seen_up_to: f64,
 }
 
 impl Default for AppConfig {
@@ -740,6 +747,8 @@ impl Default for AppConfig {
             saved_views: Vec::new(),
             active_view: None,
             alerts: AlertConfig::default(),
+            alert_panel_open: None,
+            home_seen_up_to: 0.0,
         }
     }
 }
@@ -763,6 +772,10 @@ pub struct NvrEnvConfig {
     pub default_subtype: u8,
     pub hwaccel_mode: String,
     pub custom_url_template: String,
+    /// Base address of the home-security console; empty turns the integration off.
+    pub home_security_url: String,
+    /// File holding the console access key. Only the path is ever stored here.
+    pub home_security_token_file: String,
 }
 
 impl fmt::Debug for NvrEnvConfig {
@@ -785,6 +798,8 @@ impl fmt::Debug for NvrEnvConfig {
             .field("default_subtype", &self.default_subtype)
             .field("hwaccel_mode", &self.hwaccel_mode)
             .field("custom_url_template", &self.custom_url_template)
+            .field("home_security_configured", &self.home_security_enabled())
+            .field("home_security_token_file", &self.home_security_token_file)
             .finish()
     }
 }
@@ -817,11 +832,17 @@ impl Default for NvrEnvConfig {
             custom_url_template:
                 "rtsp://{user}:{password}@{host}:{port}/cam/realmonitor?channel={channel}&subtype={subtype}"
                     .to_string(),
+            home_security_url: String::new(),
+            home_security_token_file: String::new(),
         }
     }
 }
 
 impl NvrEnvConfig {
+    pub fn home_security_enabled(&self) -> bool {
+        !self.home_security_url.trim().is_empty()
+    }
+
     pub fn is_cloud_p2p_active(&self) -> bool {
         self.use_cloud_p2p && !self.p2p_serial.trim().is_empty()
     }
@@ -1909,6 +1930,12 @@ pub fn load_env_config(path: &Path) -> NvrEnvConfig {
             cfg.custom_url_template = v;
         }
     }
+    if let Some(v) = get_val("HOME_SECURITY_URL", &file_map) {
+        cfg.home_security_url = v.trim().to_string();
+    }
+    if let Some(v) = get_val("HOME_SECURITY_TOKEN_FILE", &file_map) {
+        cfg.home_security_token_file = v.trim().to_string();
+    }
 
     zeroize_env_map(&mut file_map);
     cfg
@@ -2019,7 +2046,9 @@ pub fn save_env_config(path: &Path, cfg: &NvrEnvConfig) -> std::io::Result<()> {
          IP_CAMERA_START_CHANNEL=\"{}\"\n\
          DEFAULT_SUBTYPE=\"{}\"\n\
          HWACCEL_MODE=\"{}\"\n\
-         RTSP_CUSTOM_URL_TEMPLATE=\"{}\"\n",
+         RTSP_CUSTOM_URL_TEMPLATE=\"{}\"\n\
+         HOME_SECURITY_URL=\"{}\"\n\
+         HOME_SECURITY_TOKEN_FILE=\"{}\"\n",
         escape_env_val(&cfg.brand),
         escape_env_val(&cfg.host),
         escape_env_val(&cfg.p2p_serial),
@@ -2034,7 +2063,9 @@ pub fn save_env_config(path: &Path, cfg: &NvrEnvConfig) -> std::io::Result<()> {
         cfg.ip_camera_start_channel,
         cfg.default_subtype,
         escape_env_val(&cfg.hwaccel_mode),
-        escape_env_val(&cfg.custom_url_template)
+        escape_env_val(&cfg.custom_url_template),
+        escape_env_val(&cfg.home_security_url),
+        escape_env_val(&cfg.home_security_token_file)
     );
     let res = write_private_file(path, &content);
     content.zeroize();
@@ -2470,6 +2501,34 @@ mod tests {
     }
 
     #[test]
+    fn test_home_security_settings_roundtrip_and_old_config_loads() {
+        let dir = std::env::temp_dir().join(format!("nvr_hs_cfg_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // A config.json written before this feature: every new field takes its default.
+        let json = dir.join("config.json");
+        fs::write(&json, r#"{"fps_limit": 20, "alerts": {"enabled": true, "sound_cooldown_secs": 3}}"#)
+            .unwrap();
+        let cfg = AppConfig::load_from_path_and_sync(&json, &NvrEnvConfig::default());
+        assert_eq!((cfg.fps_limit, cfg.alerts.sound_cooldown_secs), (20, 3));
+        assert!(!cfg.alerts.nvr_events_with_home_security);
+        assert_eq!((cfg.alert_panel_open, cfg.home_seen_up_to), (None, 0.0));
+
+        // Saving the .env from Settings must keep the two new keys.
+        let env = dir.join(".env");
+        let mut env_cfg = NvrEnvConfig::default();
+        assert!(!env_cfg.home_security_enabled());
+        env_cfg.home_security_url = "http://127.0.0.1:8099".to_string();
+        env_cfg.home_security_token_file = "~/hs key".to_string();
+        save_env_config(&env, &env_cfg).unwrap();
+        let loaded = load_env_config(&env);
+        assert_eq!(loaded.home_security_url, env_cfg.home_security_url);
+        assert_eq!(loaded.home_security_token_file, env_cfg.home_security_token_file);
+        assert!(loaded.home_security_enabled());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_env_escape_and_parse_roundtrip() {
         let raw_pw = "my\"complex\\pass@123\ninjected=1";
         let escaped = escape_env_val(raw_pw);
@@ -2556,6 +2615,8 @@ mod tests {
             default_subtype: 1,
             hwaccel_mode: "auto".to_string(),
             custom_url_template: String::new(),
+            home_security_url: String::new(),
+            home_security_token_file: String::new(),
         };
 
         assert_eq!(

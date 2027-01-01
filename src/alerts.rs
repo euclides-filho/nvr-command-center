@@ -472,7 +472,7 @@ struct AlertDispatcher {
     camera_names: Mutex<BTreeMap<usize, String>>,
     muted: AtomicBool,
     audio: Mutex<AlertAudioPlayer>,
-    last_sound_played_at: Mutex<Option<Instant>>,
+    sound_gate: Mutex<SoundGate>,
     pending: Mutex<VecDeque<LiveAlertEvent>>,
     next_event_id: AtomicU64,
     egui_ctx: Option<eframe::egui::Context>,
@@ -492,7 +492,7 @@ impl AlertDispatcher {
             camera_names: Mutex::new(camera_names),
             muted: AtomicBool::new(false),
             audio: Mutex::new(AlertAudioPlayer::new()),
-            last_sound_played_at: Mutex::new(None),
+            sound_gate: Mutex::new(SoundGate::default()),
             pending: Mutex::new(VecDeque::with_capacity(64)),
             next_event_id: AtomicU64::new(1),
             egui_ctx,
@@ -565,26 +565,110 @@ impl AlertDispatcher {
             send_desktop_notification(&format!("NVR Alert - {}", cam_name), &badge);
         }
 
-        if cfg.sound_enabled && !self.muted.load(Ordering::Acquire) {
-            let now = Instant::now();
-            let cooldown = Duration::from_secs(cfg.sound_cooldown_secs);
-            let cooldown_ok = force_sound
-                || self
-                    .last_sound_played_at
-                    .lock()
-                    .ok()
-                    .map(|g| g.map(|t| now.duration_since(t) >= cooldown).unwrap_or(true))
-                    .unwrap_or(true);
-            if cooldown_ok {
-                let category = ev.sound_category();
-                if let Ok(mut player) = self.audio.lock() {
-                    if player.play_for_category(cfg, category).is_ok() {
-                        if let Ok(mut last) = self.last_sound_played_at.lock() {
-                            *last = Some(now);
-                        }
-                    }
-                }
+        self.play_alert_sound(cfg, ev.sound_category(), None, force_sound);
+    }
+
+    fn play_alert_sound(
+        &self,
+        cfg: &AlertConfig,
+        category: AlertSoundCategory,
+        urgency: Option<Urgency>,
+        force_sound: bool,
+    ) {
+        if !cfg.sound_enabled || self.muted.load(Ordering::Acquire) {
+            return;
+        }
+        let now = Instant::now();
+        let cooldown = Duration::from_secs(cfg.sound_cooldown_secs);
+        // Held across the decision and the start so two threads cannot both pass.
+        let mut gate = self.sound_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut player) = self.audio.lock() else {
+            return;
+        };
+        if (force_sound || gate.allows(urgency, now, cooldown, player.is_playing()))
+            && player.play_for_category(cfg, category).is_ok()
+        {
+            gate.played(urgency, now);
+        }
+    }
+}
+
+/// How urgent a home-security sound is. Red is `High`, yellow is `Medium`, the rest `Low`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Urgency {
+    Low,
+    Medium,
+    High,
+}
+
+/// Decides whether a sound may play now. NVR events (no urgency) share one global cooldown;
+/// home-security sounds have a cooldown per urgency.
+#[derive(Default)]
+struct SoundGate {
+    last_any: Option<Instant>,
+    last_medium: Option<Instant>,
+    last_high: Option<Instant>,
+    /// The sound started last was a red one.
+    high_started_last: bool,
+}
+
+impl SoundGate {
+    /// `playing` says whether a sound is audible right now. Nothing less urgent than a red
+    /// alert may cut a red sound off; a red one always plays.
+    fn allows(&self, urgency: Option<Urgency>, now: Instant, cooldown: Duration, playing: bool) -> bool {
+        let recent = |at: Option<Instant>| at.is_some_and(|t| now.duration_since(t) < cooldown);
+        if urgency == Some(Urgency::High) {
+            return true;
+        }
+        if playing && self.high_started_last {
+            return false;
+        }
+        match urgency {
+            Some(Urgency::Medium) => !recent(self.last_medium) && !recent(self.last_high),
+            _ => !recent(self.last_any),
+        }
+    }
+
+    fn played(&mut self, urgency: Option<Urgency>, now: Instant) {
+        self.last_any = Some(now);
+        match urgency {
+            Some(Urgency::High) => self.last_high = Some(now),
+            Some(Urgency::Medium) => self.last_medium = Some(now),
+            _ => {}
+        }
+        self.high_started_last = urgency == Some(Urgency::High);
+    }
+}
+
+/// True when the NVR's own event stream should be connected.
+pub fn nvr_events_enabled(env_cfg: &NvrEnvConfig, alert_cfg: &AlertConfig) -> bool {
+    alert_cfg.enabled
+        && (!env_cfg.home_security_enabled() || alert_cfg.nvr_events_with_home_security)
+}
+
+/// Desktop notification and sound for alerts that do not come from the NVR, sharing the
+/// user's toggles, mute, cooldown and player.
+pub struct ExternalNotifier(Arc<AlertDispatcher>);
+
+impl ExternalNotifier {
+    pub fn notify(
+        &self,
+        title: &str,
+        body: &str,
+        category: AlertSoundCategory,
+        urgency: Urgency,
+        desktop: bool,
+    ) {
+        let cfg = match self.0.alert_cfg.lock() {
+            Ok(g) => g.clone(),
+            Err(_) => return,
+        };
+        if self.0.side_effects_enabled {
+            if desktop && cfg.desktop_notifications {
+                send_desktop_notification(title, body);
             }
+            self.0
+                .play_alert_sound(&cfg, category, Some(urgency), false);
         }
     }
 }
@@ -609,7 +693,7 @@ impl AlertManager {
         camera_names: BTreeMap<usize, String>,
         egui_ctx: eframe::egui::Context,
     ) -> Self {
-        let enabled = alert_cfg.enabled;
+        let enabled = nvr_events_enabled(&env_cfg, &alert_cfg);
         let initial_status = if !enabled {
             AlertStreamStatus::Disabled
         } else if env_cfg.password.trim().is_empty() {
@@ -681,14 +765,19 @@ impl AlertManager {
         if let Ok(mut g) = self.dispatcher.camera_names.lock() {
             *g = camera_names.clone();
         }
+        let enabled = nvr_events_enabled(env_cfg, alert_cfg);
         if let Ok(mut guard) = self.target.lock() {
-            if guard.env_cfg != *env_cfg || guard.enabled != alert_cfg.enabled {
+            if guard.env_cfg != *env_cfg || guard.enabled != enabled {
                 guard.env_cfg = env_cfg.clone();
-                guard.enabled = alert_cfg.enabled;
+                guard.enabled = enabled;
                 guard.generation = guard.generation.wrapping_add(1);
                 self.reconnect_flag.store(true, Ordering::Release);
             }
         }
+    }
+
+    pub fn notifier(&self) -> ExternalNotifier {
+        ExternalNotifier(Arc::clone(&self.dispatcher))
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -1534,6 +1623,87 @@ fn run_kdialog_picker(start_dir: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_nvr_events_are_off_while_home_security_is_configured() {
+        let mut env = NvrEnvConfig::default();
+        let mut cfg = AlertConfig::default();
+        assert!(nvr_events_enabled(&env, &cfg), "unconfigured: as before");
+        env.home_security_url = "http://h".to_string();
+        assert!(!nvr_events_enabled(&env, &cfg));
+        cfg.nvr_events_with_home_security = true;
+        assert!(nvr_events_enabled(&env, &cfg));
+        cfg.enabled = false;
+        assert!(!nvr_events_enabled(&env, &cfg));
+    }
+
+    const COOLDOWN: Duration = Duration::from_secs(10);
+
+    fn gate_after(urgency: Option<Urgency>, at: Instant) -> SoundGate {
+        let mut gate = SoundGate::default();
+        gate.played(urgency, at);
+        gate
+    }
+
+    #[test]
+    fn test_red_sounds_whatever_played_before() {
+        let t = Instant::now();
+        for before in [None, Some(Urgency::Low), Some(Urgency::Medium), Some(Urgency::High)] {
+            for playing in [false, true] {
+                let gate = gate_after(before, t);
+                assert!(gate.allows(Some(Urgency::High), t, COOLDOWN, playing), "{before:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_yellow_is_held_only_by_recent_yellow_or_red() {
+        let t = Instant::now();
+        let yellow = Some(Urgency::Medium);
+        for (before, allowed) in [
+            (None, true),
+            (Some(Urgency::Low), true),
+            (Some(Urgency::Medium), false),
+            (Some(Urgency::High), false),
+        ] {
+            let gate = gate_after(before, t);
+            assert_eq!(gate.allows(yellow, t, COOLDOWN, false), allowed, "{before:?}");
+            assert!(gate.allows(yellow, t + COOLDOWN, COOLDOWN, false), "{before:?} expired");
+        }
+        // A later quiet sound does not hide the recent red.
+        let mut gate = gate_after(Some(Urgency::High), t);
+        gate.played(Some(Urgency::Low), t);
+        assert!(!gate.allows(yellow, t, COOLDOWN, false));
+    }
+
+    #[test]
+    fn test_low_and_nvr_sounds_are_held_by_any_recent_sound() {
+        let t = Instant::now();
+        for urgency in [None, Some(Urgency::Low)] {
+            assert!(SoundGate::default().allows(urgency, t, COOLDOWN, false));
+            for before in [None, Some(Urgency::Low), Some(Urgency::Medium), Some(Urgency::High)] {
+                let gate = gate_after(before, t);
+                assert!(!gate.allows(urgency, t, COOLDOWN, false), "{before:?}");
+                assert!(gate.allows(urgency, t + COOLDOWN, COOLDOWN, false));
+            }
+        }
+        // NVR only: a sound still playing is replaced once the cooldown is over, as before.
+        let gate = gate_after(None, t);
+        assert!(gate.allows(None, t + COOLDOWN, COOLDOWN, true));
+        assert!(gate.allows(None, t, Duration::ZERO, true));
+    }
+
+    #[test]
+    fn test_nothing_less_urgent_cuts_a_playing_red_sound() {
+        let t = Instant::now();
+        let gate = gate_after(Some(Urgency::High), t);
+        for urgency in [None, Some(Urgency::Low), Some(Urgency::Medium)] {
+            for cooldown in [Duration::ZERO, COOLDOWN] {
+                assert!(!gate.allows(urgency, t + COOLDOWN, cooldown, true), "{urgency:?}");
+            }
+            assert!(gate.allows(urgency, t + COOLDOWN, COOLDOWN, false), "{urgency:?}");
+        }
+    }
 
     #[test]
     fn test_parse_dahua_cross_line_detection_with_json_data() {
