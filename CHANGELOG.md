@@ -7,6 +7,29 @@ All notable changes to **NVR Command Center** are documented in this file.
 ### Added
 - **Home-security notifications in the alert panel (`src/home_security.rs`, `src/home_security_ui.rs`):** With `HOME_SECURITY_URL` and `HOME_SECURITY_TOKEN_FILE` set (or filled in under Settings > Alerts & Audio), the right-side drawer lists the console's notifications in Portuguese, with pictures, level colours, type filters, a count of unseen red alerts that jumps to the newest one, and a visible connection state. Clicking a notification keeps it in the list, marks only that one as seen and plays the NVR recording from 5 s before the event began, or from a fixed time before the notification when the console does not send a usable `started` (`src/event_playback.rs`); **Ao vivo** shows the camera live instead. A missing recording, a recording not ready yet and an unreachable NVR each get a message. Tile highlight, toast, desktop notification and sound fire for new notifications only. The NVR's own event stream is off in this mode unless re-enabled in Settings. Without these settings nothing changes. Adds the `jpeg` feature of `image`.
 
+## [3.1.2] - 2026-12-31
+
+### Fixed
+- **Snap Camera Connections Blocked by AppArmor (`src/auth_gateway.rs`, `src/p2p.rs`):** Under strict Snap confinement, reading `/proc/<pid>/net/tcp` and `/proc/<pid>/net/tcp6` returns `EACCES` without manual `network-observe`, causing both `AuthGateway` and `P2PTunnelManager` to fail closed and reject every local `ffmpeg`/`ffprobe` stream. Both helpers now distinguish `PermissionDenied` from `NotFound` and allow loopback only when `SNAP` is set and both `/proc/net/tcp*` reads return `PermissionDenied` (keeping `AuthGateway`'s 1-time 128-bit `OsRng` token check and strict fail-closed UID verification everywhere else).
+- **Welcome Modal Version (`src/app.rs`):** Driven from `CARGO_PKG_VERSION` instead of hardcoded `v3.0`.
+
+## [3.1.1] - 2026-12-30
+
+### Fixed
+- **Snap Launch Failure on Wayland & X11 (`snap/snapcraft.yaml`, `.github/workflows/snap.yml`):** Fixes [#2](https://github.com/pulkitmundra/nvr-command-center/issues/2) (root-caused by **@kamekode**).
+  - Bundled `xkb-data` (`/usr/share/X11/xkb`) into the `core24` Snap and exported `XKB_CONFIG_ROOT="$SNAP/usr/share/X11/xkb"` in `bin/rtsp-viewer-launch`, eliminating the `XKBNotFound` panic on both Wayland and X11 sessions.
+  - Resolved relative `WAYLAND_DISPLAY` sockets (e.g. `wayland-0`) against the host runtime directory (`dirname "$XDG_RUNTIME_DIR"`) when running under Snap strict confinement (`/run/user/<uid>/snap.nvr-command-center`), eliminating `WaylandError(Connection(NoCompositor))`.
+
+## [3.1.0] - 2026-12-18
+
+### Added
+- **14 Grid Layout Presets, Custom Grid Editor, Drag-and-Drop & Saved Views (`src/config.rs`, `src/app.rs`, `src/stream.rs`):** Contributed by **Euclides Filho ([@euclides-filho](https://github.com/euclides-filho))**. Unlocks 14 preset layouts, a custom grid editor modal with overlap/gap validation, drag-and-drop channel arrangement, saved views, and automatic `background_eco` throttling for hidden cameras (`set_visible_channels`).
+- **Top-Bar Support Pill (`src/app.rs`):** Added a compact **Coffee** pill beside **Patrol** in the command bar for quick access to **Buy Me a Coffee** and **GitHub Sponsors**.
+
+### Fixed & Upgraded
+- **Dahua Playback Digest Race & MP4 -> RTSP Fallback (`src/nvr_api.rs`, `src/playback.rs`):** Contributed by **Euclides Filho ([@euclides-filho](https://github.com/euclides-filho))**. Holds `cold_guard` until Digest challenge caching finishes and exits early into `SwitchToRtspFallback` when `loadfile.cgi` serves non-DHAV MP4 containers.
+- **Dependencies, CI & Pinned Known-Answer Tests (`Cargo.toml`, `.github/workflows/snap.yml`, `src/auth_gateway.rs`, `src/p2p.rs`, `src/main.rs`):** Contributed by **Euclides Filho ([@euclides-filho](https://github.com/euclides-filho))**. Upgraded `rand` (`0.10`), `base64` (`0.23`), `quick-xml` (`0.42`), RustCrypto (`digest 0.11` / `cipher 0.5`), `image` (`0.25.10`), `chrono` (`0.4.46`), and `actions/checkout@v7` with pinned pre-upgrade crypto, Base64, and icon pixel fingerprint tests.
+
 ## [3.0.2] - 2026-11-21
 
 ### Added
