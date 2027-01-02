@@ -1,5 +1,6 @@
 use crate::home_security;
-use crate::home_security_ui::{self, Action, HomeView, PanelFlags};
+use crate::event_playback::{self, EventPlayback, Phase, Report, Step};
+use crate::home_security_ui::{self, Action, HomeView, PanelFlags, PlaybackCard};
 use crate::alerts::Urgency;
 use crate::alerts::{
     spawn_audio_file_picker, AlertManager, AlertSoundCategory, AlertStreamStatus,
@@ -1138,6 +1139,8 @@ pub struct CameraViewerApp {
     /// Set while home-security is configured.
     home: Option<home_security::Client>,
     home_view: HomeView,
+    /// The notification whose recording is open.
+    event_playback: Option<EventPlayback>,
     /// The drawer shows the NVR's own events instead of the home-security list.
     show_nvr_events_tab: bool,
     unread_alert_count: usize,
@@ -1332,6 +1335,7 @@ impl CameraViewerApp {
             show_alert_drawer,
             home,
             home_view,
+            event_playback: None,
             show_nvr_events_tab: false,
             unread_alert_count: 0,
             alert_muted: false,
@@ -1803,6 +1807,26 @@ impl CameraViewerApp {
 
     fn enter_playback_single(&mut self, channel: usize, preserve_playhead: bool) {
         let ch = channel.clamp(1, self.app_cfg.num_cameras.max(1));
+        let start_ms = if preserve_playhead && self.playback_mgr.is_active() {
+            self.playback_mgr.playhead_epoch_ms()
+        } else {
+            self.default_playback_start_ms(ch)
+        };
+        self.enter_playback_at(ch, start_ms);
+
+        let ts_label = epoch_ms_to_local_naive(start_ms).format("%H:%M:%S");
+        self.show_toast_kind(
+            ToastKind::Info,
+            format!(
+                "{} -> 1080p Playback ({})",
+                self.app_cfg.camera_display_name(ch),
+                ts_label
+            ),
+        );
+    }
+
+    /// Opens one camera's recording at a moment, whatever is on screen now.
+    fn enter_playback_at(&mut self, ch: usize, start_ms: i64) {
         self.patrol_active = false;
         self.arrange_mode = false;
         self.dragging_channel = None;
@@ -1811,12 +1835,6 @@ impl CameraViewerApp {
         if self.fullscreen_channel.is_some() {
             self.fullscreen_channel = Some(ch);
         }
-
-        let start_ms = if preserve_playhead && self.playback_mgr.is_active() {
-            self.playback_mgr.playhead_epoch_ms()
-        } else {
-            self.default_playback_start_ms(ch)
-        };
 
         if let Some(tile) = self.tiles.get_mut(&ch) {
             tile.pb_last_uploaded_seq = 0;
@@ -1832,16 +1850,99 @@ impl CameraViewerApp {
         } else {
             self.timeline_ui.recenter_on_playhead(start_ms);
         }
+    }
 
-        let ts_label = epoch_ms_to_local_naive(start_ms).format("%H:%M:%S");
-        self.show_toast_kind(
-            ToastKind::Info,
-            format!(
-                "{} -> 1080p Playback ({})",
-                self.app_cfg.camera_display_name(ch),
-                ts_label
-            ),
-        );
+    /// Plays the recording of a notification; a click while another loads replaces it.
+    fn play_home_item(&mut self, item: &home_security::Item) {
+        let wall_ms = Local::now().timestamp_millis();
+        match event_playback::Target::new(item, self.app_cfg.num_cameras, wall_ms) {
+            Ok(target) => self.open_event_recording(target),
+            Err(why) => self.show_toast_kind(ToastKind::Warning, why),
+        }
+    }
+
+    fn open_event_recording(&mut self, target: event_playback::Target) {
+        let (ch, start_ms) = (target.channel, target.start_ms);
+        // Smart Skip or a leftover speed would run past the event.
+        self.playback_mgr.set_smart_skip_mode(SmartSkipMode::Off);
+        self.playback_mgr.set_speed(1.0);
+        // The last frame of another moment must not pass for this one.
+        if let Some(tile) = self.tiles.get_mut(&ch) {
+            tile.pb_texture = None;
+        }
+        self.enter_playback_at(ch, start_ms);
+        let event_date = epoch_ms_to_local_naive(target.event_ms).date();
+        self.playback_mgr.request_day_timeline(ch, event_date, false);
+        let serial = self.playback_mgr.session_serial();
+        self.event_playback = Some(EventPlayback::new(target, serial, Instant::now()));
+    }
+
+    /// Recorded spans of both days a notification touches, once the NVR listed them.
+    fn event_coverage(&self, target: &event_playback::Target) -> Option<Vec<(i64, i64)>> {
+        let day = |ms| epoch_ms_to_local_naive(ms).date();
+        let mut days = vec![day(target.start_ms), day(target.event_ms)];
+        days.dedup();
+        let mut spans = Vec::new();
+        for date in days {
+            if self.playback_mgr.is_timeline_loading(target.channel, date) {
+                return None;
+            }
+            let index = self.playback_mgr.day_timeline(target.channel, date)?;
+            if !index.api_supported {
+                return None;
+            }
+            spans.extend(index.coverage.iter().map(|s| (s.start_ms, s.end_ms)));
+        }
+        Some(spans)
+    }
+
+    fn tick_event_playback(&mut self) {
+        let Some(mut event) = self.event_playback.take() else {
+            return;
+        };
+        let ch = event.target.channel;
+        // Closed, moved to another camera or seeked by hand: the user took over.
+        if !self.playback_mgr.is_active()
+            || self.playback_mgr.is_sync_2x2()
+            || self.playback_mgr.primary_channel() != Some(ch)
+            || self.playback_mgr.session_serial() != event.serial
+        {
+            return;
+        }
+        let Some(slot) = self.playback_mgr.slot(ch) else {
+            return;
+        };
+        let coverage = if event.wants_coverage() {
+            self.event_coverage(&event.target)
+        } else {
+            None
+        };
+        let error = slot.last_error.lock().ok().and_then(|e| e.clone());
+        let report = Report {
+            status: slot.status(),
+            has_frame: slot.frame_seq.load(Ordering::Acquire) > 0,
+            error: error.as_deref(),
+            coverage: coverage.as_deref(),
+        };
+        let before = event.phase;
+        let step = event.poll(report, Instant::now(), Local::now().timestamp_millis());
+        match step {
+            Some(Step::Reopen) => {
+                // Closing drops cached footage, which may end before the event.
+                self.playback_mgr.close();
+                self.enter_playback_at(ch, event.target.start_ms);
+            }
+            Some(Step::Seek(ms)) => {
+                self.timeline_ui.recenter_on_playhead(ms);
+                self.playback_mgr.seek(ms, true);
+            }
+            None => {}
+        }
+        event.serial = self.playback_mgr.session_serial();
+        if event.phase != before && matches!(event.phase, Phase::Failed(_)) {
+            self.show_toast_kind(ToastKind::Warning, event.text());
+        }
+        self.event_playback = Some(event);
     }
 
     fn enter_playback_sync_2x2(&mut self) {
@@ -4219,6 +4320,15 @@ impl CameraViewerApp {
             muted: self.alert_muted,
             sound_playing: self.alert_mgr.is_sound_playing(),
             nvr_tab: home_security_nvr_events_on(&self.app_cfg),
+            num_cameras: self.app_cfg.num_cameras,
+            playback: self.event_playback.as_ref().map(|e| PlaybackCard {
+                item_id: e.target.item_id.clone(),
+                title: e.target.title.clone(),
+                text: e.text(),
+                warning: e.is_warning(),
+                can_retry: e.can_retry(),
+                channel: e.target.channel,
+            }),
         };
         let view = &mut self.home_view;
         let actions = alert_side_panel()
@@ -4243,11 +4353,19 @@ impl CameraViewerApp {
                         c.request_image(&id, &path);
                     }
                 }
-                Action::Focus(channel) => {
-                    if let Some(ch) = valid_channel(channel, self.app_cfg.num_cameras) {
+                Action::Play(item) => self.play_home_item(&item),
+                Action::Live(ch) => {
+                    if let Some(ch) = valid_channel(Some(ch), self.app_cfg.num_cameras) {
                         self.focus_camera_from_alert(ch);
                     }
                 }
+                Action::RetryPlayback => {
+                    if let Some(event) = self.event_playback.take() {
+                        self.playback_mgr.close();
+                        self.open_event_recording(event.target);
+                    }
+                }
+                Action::ClosePlayback => self.exit_playback_to_live(),
                 Action::SaveSeen(up_to) => {
                     self.app_cfg.home_seen_up_to = up_to;
                     if let Err(e) = self.app_cfg.save() {
@@ -9983,6 +10101,7 @@ impl eframe::App for CameraViewerApp {
             }
         }
 
+        self.tick_event_playback();
         self.update_gpu_textures(ctx);
 
         // Render Event Drawer (SidePanel::right) BEFORE floating Top Bar & floating Timeline Dock

@@ -20,6 +20,8 @@ const TEXT_DIM: Color32 = Color32::from_rgb(161, 161, 170);
 const THUMB_SIZE: Vec2 = Vec2::new(72.0, 44.0);
 const MAX_TEXTURES: usize = 64;
 const MAX_ROWS: usize = 200;
+/// Title, up to three lines of text and two rows of buttons.
+const PLAYBACK_BAR_HEIGHT: f32 = 120.0;
 const IMAGE_RETRY: Duration = Duration::from_secs(15);
 const IMAGE_TRIES: u32 = 3;
 /// A request dropped from the bounded fetch queue is asked for again after this.
@@ -95,30 +97,25 @@ pub fn connection_text(snap: &Snapshot) -> (Color32, String) {
     }
 }
 
-/// Newest first, unseen red on top. Returns the rows, how many of them are pinned and how
-/// many unseen red items the filter hides.
+/// The rows in time order, newest first, and how many unseen red items the filter hides.
+/// Being seen never moves a row, and an unseen red or already opened one is never cut off.
 pub fn arrange<'a>(
     items: &'a [std::sync::Arc<Item>],
     seen: &Seen,
     filter: &HashSet<Kind>,
-) -> (Vec<&'a Item>, usize, usize) {
-    let mut pinned = Vec::new();
-    let mut rest = Vec::new();
+) -> (Vec<&'a Item>, usize) {
+    let mut rows = Vec::new();
     let mut hidden = 0;
     for item in items {
         let item: &Item = item;
         let unseen = seen.is_unseen_red(item);
         if !filter.is_empty() && !filter.contains(&item.kind) {
             hidden += usize::from(unseen);
-        } else if unseen {
-            pinned.push(item);
-        } else if rest.len() < MAX_ROWS {
-            rest.push(item);
+        } else if unseen || rows.len() < MAX_ROWS || seen.was_opened(item) {
+            rows.push(item);
         }
     }
-    let n = pinned.len();
-    pinned.extend(rest);
-    (pinned, n, hidden)
+    (rows, hidden)
 }
 
 struct Entry<T> {
@@ -216,12 +213,27 @@ pub enum Action {
     ToggleMute,
     StopSound,
     SetRecords(bool),
-    /// An item was clicked.
-    Focus(Option<usize>),
+    /// An item was clicked: show its recording.
+    Play(Box<Item>),
+    /// Show this NVR channel live.
+    Live(usize),
+    RetryPlayback,
+    /// Leave the recording and go back to the live wall.
+    ClosePlayback,
     /// The seen watermark moved and should be saved.
     SaveSeen(f64),
     FetchImage { id: String, path: String },
     ShowNvr,
+}
+
+/// The notification whose recording is open.
+pub struct PlaybackCard {
+    pub item_id: String,
+    pub title: String,
+    pub text: String,
+    pub warning: bool,
+    pub can_retry: bool,
+    pub channel: usize,
 }
 
 pub struct PanelFlags {
@@ -229,12 +241,18 @@ pub struct PanelFlags {
     pub sound_playing: bool,
     /// The NVR's own events are on too, so offer to show them.
     pub nvr_tab: bool,
+    pub num_cameras: usize,
+    pub playback: Option<PlaybackCard>,
 }
 
 pub struct HomeView {
     pub seen: Seen,
     pub filter: HashSet<Kind>,
     thumbs: ThumbCache<TextureHandle>,
+    /// Scroll to this item in the next list drawn, to the centre if asked.
+    scroll_to: Option<(String, Option<egui::Align>)>,
+    /// The item whose recording was open in the last list drawn.
+    selected: Option<String>,
 }
 
 impl HomeView {
@@ -243,6 +261,8 @@ impl HomeView {
             seen: Seen::with_watermark(seen_up_to),
             filter: HashSet::new(),
             thumbs: ThumbCache::new(MAX_TEXTURES),
+            scroll_to: None,
+            selected: None,
         }
     }
 
@@ -317,8 +337,25 @@ impl HomeView {
             if flags.sound_playing && ui.small_button("Parar som").clicked() {
                 actions.push(Action::StopSound);
             }
-            if snap.items.iter().any(|i| self.seen.is_unseen_red(i))
-                && ui.small_button("Marcar tudo como visto").clicked()
+            // Always drawn, so the list does not shift under the pointer after a click.
+            let unseen = snap.items.iter().filter(|i| self.seen.is_unseen_red(i)).count();
+            let text = RichText::new(format!("Vermelhos não vistos: {unseen}"))
+                .size(11.0)
+                .color(if unseen > 0 { RED } else { TEXT_DIM });
+            if ui
+                .add_enabled(unseen > 0, egui::Button::new(text).small())
+                .on_hover_text("Ir para o mais recente")
+                .clicked()
+            {
+                self.scroll_to = arrange(&snap.items, &self.seen, &self.filter)
+                    .0
+                    .into_iter()
+                    .find(|i| self.seen.is_unseen_red(i))
+                    .map(|i| (i.id.clone(), Some(egui::Align::Center)));
+            }
+            if ui
+                .add_enabled(unseen > 0, egui::Button::new("Marcar tudo como visto").small())
+                .clicked()
             {
                 self.seen.mark_all(&snap.items);
                 actions.push(Action::SaveSeen(self.seen.up_to));
@@ -347,7 +384,9 @@ impl HomeView {
         }
         ui.separator();
 
-        let (rows, pinned, hidden) = arrange(&snap.items, &self.seen, &self.filter);
+        playback_bar(ui, flags.playback.as_ref(), &mut actions);
+
+        let (rows, hidden) = arrange(&snap.items, &self.seen, &self.filter);
         if hidden > 0 {
             ui.label(
                 RichText::new(format!("Alertas vermelhos ocultos pelo filtro: {hidden}"))
@@ -368,12 +407,19 @@ impl HomeView {
             return actions;
         }
         let now = Instant::now();
+        let selected = flags.playback.as_ref().map(|p| p.item_id.as_str());
+        if self.selected.as_deref() != selected {
+            // The timeline takes room from the list; keep the clicked row in sight.
+            self.selected = selected.map(str::to_string);
+            self.scroll_to = self.selected.clone().map(|id| (id, None));
+        }
         egui::ScrollArea::vertical()
             .id_salt("home_security_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for (index, item) in rows.into_iter().enumerate() {
-                    self.row(ui, item, index < pinned, now, &mut actions);
+                for item in rows {
+                    let live = item.channel.filter(|c| (1..=flags.num_cameras).contains(c));
+                    self.row(ui, item, selected == Some(&item.id), live, now, &mut actions);
                     ui.add_space(4.0);
                 }
             });
@@ -384,28 +430,40 @@ impl HomeView {
         &mut self,
         ui: &mut egui::Ui,
         item: &Item,
-        pinned: bool,
+        selected: bool,
+        live: Option<usize>,
         now: Instant,
         actions: &mut Vec<Action>,
     ) {
-        let dim = if item.cleared {
+        let seen = self.seen.is_seen(item);
+        let unseen_red = self.seen.is_unseen_red(item);
+        let dim = if selected {
+            1.0
+        } else if item.cleared {
             0.45
-        } else if !item.pushed {
+        } else if seen || !item.pushed {
             0.65
         } else {
             1.0
         };
         let accent = level_color(item.level).gamma_multiply(dim);
-        let fill = if !item.pushed {
+        let fill = if selected {
+            Color32::from_rgb(20, 46, 62)
+        } else if !item.pushed {
             Color32::TRANSPARENT
-        } else if pinned {
+        } else if unseen_red {
             Color32::from_rgb(52, 24, 26)
         } else {
             CARD
         };
+        let mut live_rect = None;
         let frame = egui::Frame::none()
             .fill(fill)
-            .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.4)))
+            .stroke(if selected {
+                Stroke::new(1.5_f32, BLUE)
+            } else {
+                Stroke::new(1.0_f32, accent.gamma_multiply(0.4))
+            })
             .rounding(Rounding::same(6.0))
             .inner_margin(egui::Margin { left: 10.0, right: 6.0, top: 5.0, bottom: 5.0 })
             .show(ui, |ui| {
@@ -450,11 +508,18 @@ impl HomeView {
                                 .wrap(),
                             );
                         });
-                        ui.label(
-                            RichText::new(detail_line(item))
-                                .size(10.5)
-                                .color(TEXT_DIM.gamma_multiply(dim)),
-                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(detail_line(item))
+                                    .size(10.5)
+                                    .color(TEXT_DIM.gamma_multiply(dim)),
+                            );
+                            if live.is_some() {
+                                let text = RichText::new("Ao vivo").size(10.5).color(BLUE);
+                                let button = egui::Button::new(text).small();
+                                live_rect = Some(ui.add(button).rect);
+                            }
+                        });
                     });
                 });
             });
@@ -473,9 +538,56 @@ impl HomeView {
         }
         if response.clicked() {
             self.seen.mark(item);
-            actions.push(Action::Focus(item.channel));
+            actions.push(Action::Play(Box::new(item.clone())));
+        }
+        // After the row, so that it gets the click instead of the row.
+        if let (Some(rect), Some(channel)) = (live_rect, live) {
+            let button = ui
+                .interact(rect, ui.id().with((&item.id, "live")), Sense::click())
+                .on_hover_text("Ver esta câmera ao vivo");
+            if button.clicked() {
+                self.seen.mark(item);
+                actions.push(Action::Live(channel));
+            }
+        }
+        if let Some((_, align)) = self.scroll_to.take_if(|(id, _)| *id == item.id) {
+            ui.scroll_to_rect(rect, align);
         }
     }
+}
+
+/// What is being played, at the bottom. Its height is fixed so that opening a recording
+/// does not move the list.
+fn playback_bar(ui: &mut egui::Ui, card: Option<&PlaybackCard>, actions: &mut Vec<Action>) {
+    egui::TopBottomPanel::bottom("home_security_playback")
+        .exact_height(PLAYBACK_BAR_HEIGHT)
+        .show_inside(ui, |ui| {
+            ui.add_space(4.0);
+            let Some(card) = card else {
+                ui.label(
+                    RichText::new("Clique em um aviso para ver a gravação do momento.")
+                        .size(11.0)
+                        .color(TEXT_DIM),
+                );
+                return;
+            };
+            let title = RichText::new(&card.title).size(11.5).strong().color(TEXT);
+            ui.add(egui::Label::new(title).truncate());
+            let color = if card.warning { YELLOW } else { TEXT_DIM };
+            ui.add(egui::Label::new(RichText::new(&card.text).size(11.0).color(color)).wrap());
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Ver ao vivo").clicked() {
+                    actions.push(Action::Live(card.channel));
+                }
+                if ui.small_button("Voltar às câmeras").clicked() {
+                    actions.push(Action::ClosePlayback);
+                }
+                // Last, so that no other button takes its place under the pointer.
+                if card.can_retry && ui.small_button("Tentar de novo").clicked() {
+                    actions.push(Action::RetryPlayback);
+                }
+            });
+        });
 }
 
 #[cfg(test)]

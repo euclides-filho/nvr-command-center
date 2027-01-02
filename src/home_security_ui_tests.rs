@@ -22,7 +22,7 @@ fn sample() -> serde_json::Value {
 }
 
 fn flags() -> PanelFlags {
-    PanelFlags { muted: false, sound_playing: true, nvr_tab: true }
+    PanelFlags { muted: false, sound_playing: true, nvr_tab: true, num_cameras: 12, playback: None }
 }
 
 /// Runs one headless frame and returns every painted text with its position.
@@ -59,33 +59,120 @@ fn index(texts: &[(String, Pos2)], needle: &str) -> usize {
         .unwrap_or_else(|| panic!("{needle} not painted: {texts:?}"))
 }
 
-#[test]
-fn panel_draws_pinned_red_first_and_click_focuses_and_marks_seen() {
-    let ctx = egui::Context::default();
-    let mut view = HomeView::new(0.0);
-    let snap = snapshot(ConnState::Connected, sample());
-    frame(&ctx, &mut view, &snap, vec![]);
-    let (texts, actions) = frame(&ctx, &mut view, &snap, vec![]);
-    assert!(index(&texts, "Pessoa no quintal") < index(&texts, "Carro na rua"), "unseen red is pinned");
-    assert!(index(&texts, "Carro na rua") < index(&texts, "Gato na sala"));
-    index(&texts, "x3");
-    index(&texts, "encerrado");
-    index(&texts, "registro");
-    index(&texts, "Marcar tudo como visto");
-    assert!(actions.is_empty(), "the picture is asked for once, on the first frame: {actions:?}");
-
-    let pos = texts[index(&texts, "Pessoa no quintal")].1;
+fn click(ctx: &egui::Context, view: &mut HomeView, snap: &Snapshot, pos: Pos2) -> Vec<Action> {
     let button = |pressed| Event::PointerButton {
         pos,
         button: PointerButton::Primary,
         pressed,
         modifiers: Default::default(),
     };
-    frame(&ctx, &mut view, &snap, vec![Event::PointerMoved(pos), button(true)]);
-    let (_, actions) = frame(&ctx, &mut view, &snap, vec![button(false)]);
-    assert_eq!(actions, vec![Action::Focus(Some(2))]);
+    frame(ctx, view, snap, vec![Event::PointerMoved(pos), button(true)]);
+    frame(ctx, view, snap, vec![button(false)]).1
+}
+
+#[test]
+fn a_clicked_item_stays_where_it_was_and_only_it_is_seen() {
+    let ctx = egui::Context::default();
+    let mut view = HomeView::new(0.0);
+    let mut items = sample();
+    items.as_array_mut().unwrap().push(serde_json::json!({"id": "red2", "epoch": 90,
+        "level": "red", "type": "person", "channel": 4, "title": "Pessoa no hall", "pushed": true}));
+    let snap = snapshot(ConnState::Connected, items);
+    frame(&ctx, &mut view, &snap, vec![]);
+    let (texts, actions) = frame(&ctx, &mut view, &snap, vec![]);
+    for needle in ["x3", "encerrado", "registro", "Marcar tudo como visto", "não vistos: 2"] {
+        index(&texts, needle);
+    }
+    assert!(actions.is_empty(), "the picture is asked for once, on the first frame: {actions:?}");
+    let titles = ["Carro na rua", "Gato na sala", "Pessoa no quintal", "Pessoa no hall"];
+    let places = |texts: &[(String, Pos2)]| titles.map(|t| texts[index(texts, t)].1);
+    let before = places(&texts);
+    assert!(before.windows(2).all(|w| w[0].y < w[1].y), "newest first: {before:?}");
+
+    let actions = click(&ctx, &mut view, &snap, before[2]);
+    let [Action::Play(item)] = actions.as_slice() else { panic!("{actions:?}") };
+    assert_eq!((item.id.as_str(), item.channel, item.epoch), ("red", Some(2), 100.0));
     let (texts, _) = frame(&ctx, &mut view, &snap, vec![]);
-    assert!(index(&texts, "Carro na rua") < index(&texts, "Pessoa no quintal"), "seen: back in order");
+    assert_eq!(places(&texts), before, "nothing moved");
+    index(&texts, "não vistos: 1");
+    for item in &snap.items {
+        assert_eq!(view.seen.is_seen(item), item.id == "red", "{}", item.id);
+    }
+}
+
+#[test]
+fn the_live_button_does_not_open_the_recording() {
+    let ctx = egui::Context::default();
+    let mut view = HomeView::new(0.0);
+    let snap = snapshot(ConnState::Connected, sample());
+    frame(&ctx, &mut view, &snap, vec![]);
+    let (texts, _) = frame(&ctx, &mut view, &snap, vec![]);
+    assert_eq!(texts.iter().filter(|(t, _)| t == "Ao vivo").count(), 1, "only with a channel");
+    let pos = texts[index(&texts, "Ao vivo")].1;
+    assert_eq!(click(&ctx, &mut view, &snap, pos), vec![Action::Live(2)]);
+}
+
+#[test]
+fn an_arriving_item_leaves_the_open_recording_alone() {
+    let ctx = egui::Context::default();
+    let mut view = HomeView::new(0.0);
+    let mut items = sample();
+    for round in 0..2 {
+        let snap = snapshot(ConnState::Connected, items.clone());
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let out = ctx.run(RawInput::default(), |ctx| {
+                egui::SidePanel::right("t").exact_width(240.0).show(ctx, |ui| {
+                    let playback = Some(PlaybackCard {
+                        item_id: "red".into(),
+                        title: "Tocando".into(),
+                        text: "O NVR não respondeu.".into(),
+                        warning: true,
+                        can_retry: true,
+                        channel: 2,
+                    });
+                    let actions = view.show(ui, &snap, PanelFlags { playback, ..flags() });
+                    assert!(actions.iter().all(|a| matches!(a, Action::FetchImage { .. })));
+                });
+            });
+            let (mut left, mut right) = (f32::MAX, f32::MIN);
+            for shape in &out.shapes {
+                if let Shape::Text(t) = &shape.shape {
+                    left = left.min(t.pos.x);
+                    right = right.max(t.pos.x + t.galley.size().x);
+                }
+            }
+            let width = right - left;
+            assert!(width < 240.0, "the three buttons must not widen the panel: {width}");
+            texts = out.shapes.into_iter().filter_map(|c| match c.shape {
+                Shape::Text(t) => Some((t.galley.text().to_string(), t.pos)),
+                _ => None,
+            }).collect::<Vec<_>>();
+        }
+        for needle in ["Tocando", "O NVR não respondeu.", "Tentar de novo", "Ver ao vivo", "Voltar às câmeras"] {
+            index(&texts, needle);
+        }
+        assert_eq!(texts.iter().any(|(t, _)| t == "Novo"), round == 1);
+        items.as_array_mut().unwrap().push(serde_json::json!({"id": "new", "epoch": 300,
+            "level": "red", "type": "person", "channel": 5, "title": "Novo", "pushed": true}));
+    }
+}
+
+#[test]
+fn a_long_list_never_cuts_an_unseen_red_or_an_opened_item() {
+    let mut items: Vec<_> = (0..MAX_ROWS + 50)
+        .map(|i| serde_json::json!({"id": format!("b{i}"), "epoch": 1000 + i, "pushed": true}))
+        .collect();
+    items.push(serde_json::json!({"id": "red", "epoch": 5, "level": "red", "pushed": true}));
+    let snap = snapshot(ConnState::Connected, items.into());
+    let mut seen = Seen::default();
+    let last = |seen: &Seen| {
+        let (rows, _) = arrange(&snap.items, seen, &HashSet::new());
+        (rows.len(), rows.last().unwrap().id.clone())
+    };
+    assert_eq!(last(&seen), (MAX_ROWS + 1, "red".to_string()));
+    seen.mark(snap.items.last().unwrap());
+    assert_eq!(last(&seen), (MAX_ROWS + 1, "red".to_string()), "still there after the click");
 }
 
 #[test]
@@ -130,10 +217,10 @@ fn filter_keeps_hidden_red_alerts_visible_as_a_count() {
     let snap = snapshot(ConnState::Connected, sample());
     let seen = Seen::default();
     let filter = HashSet::from([Kind::Car]);
-    let (rows, pinned, hidden) = arrange(&snap.items, &seen, &filter);
-    assert_eq!((rows.len(), pinned, hidden), (1, 0, 1));
-    let (rows, pinned, hidden) = arrange(&snap.items, &seen, &HashSet::new());
-    assert_eq!((rows[0].id.as_str(), pinned, hidden), ("red", 1, 0));
+    let (rows, hidden) = arrange(&snap.items, &seen, &filter);
+    assert_eq!((rows.len(), hidden), (1, 1));
+    let (rows, hidden) = arrange(&snap.items, &seen, &HashSet::new());
+    assert_eq!((rows.len(), hidden), (3, 0));
 }
 
 #[test]
@@ -143,7 +230,7 @@ fn bundled_font_has_every_panel_glyph() {
     let mut text = "Avisos da casa Pessoa Animal Carro Ônibus Sistema PES ANI CAR ÔNI SIS OUT \
         Sem conexão: a lista pode estar desatualizada. Marcar tudo como visto Silenciar \
         Mostrar também os registros última atualização Não configurado não dá para saber \
-        · x3 ... ALERTA áçãéíóúâêôÀÉ"
+        · x3 ... ALERTA Ao vivo Vermelhos não vistos Voltar às câmeras Carregando a gravação áçãéíóúâêôÀÉ"
         .to_string();
     text.push_str("0123456789:");
     ctx.fonts(|f| {

@@ -53,8 +53,11 @@ pub enum Kind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
     pub id: String,
+    /// When it was first sent.
     pub epoch: f64,
     pub updated: f64,
+    /// When the event itself began, if the server knows.
+    pub started: Option<f64>,
     pub level: Level,
     pub ring: Option<u8>,
     pub kind: Kind,
@@ -113,6 +116,8 @@ struct RawItem {
     #[serde(default)]
     updated: Option<f64>,
     #[serde(default)]
+    started: serde_json::Value,
+    #[serde(default)]
     level: Option<String>,
     #[serde(default)]
     ring: Option<i64>,
@@ -159,6 +164,7 @@ fn convert_item(value: serde_json::Value) -> Option<Item> {
         id: r.id,
         epoch: r.epoch,
         updated: r.updated.filter(|u| u.is_finite()).unwrap_or(r.epoch),
+        started: r.started.as_f64(),
         level: match r.level.as_deref() {
             Some("red") => Level::Red,
             Some("yellow") => Level::Yellow,
@@ -312,7 +318,7 @@ impl Store {
     }
 }
 
-/// Which red items the user has already looked at.
+/// Which items the user has already looked at.
 #[derive(Default)]
 pub struct Seen {
     ids: HashSet<String>,
@@ -327,11 +333,16 @@ impl Seen {
     }
 
     pub fn is_unseen_red(&self, item: &Item) -> bool {
-        item.level == Level::Red
-            && item.pushed
-            && item.epoch > self.up_to
-            && !self.ids.contains(&item.id)
-            && !self.prints.contains(&fingerprint(item))
+        item.level == Level::Red && item.pushed && !self.is_seen(item)
+    }
+
+    /// Opened by a click or covered by "mark all as seen".
+    pub fn is_seen(&self, item: &Item) -> bool {
+        item.epoch <= self.up_to || self.was_opened(item)
+    }
+
+    pub fn was_opened(&self, item: &Item) -> bool {
+        self.ids.contains(&item.id) || self.prints.contains(&fingerprint(item))
     }
 
     pub fn mark(&mut self, item: &Item) {
