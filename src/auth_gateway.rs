@@ -30,7 +30,7 @@ const MAX_IN_FLIGHT_REQUESTS: usize = 16;
 pub mod digest {
     use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
     use md5::{Digest as _, Md5};
-    use rand::{rngs::OsRng, RngCore};
+    use rand::Rng;
     use sha2::Sha256;
     use zeroize::Zeroizing;
 
@@ -129,10 +129,10 @@ pub mod digest {
         out
     }
 
-    /// Generates 16 random bytes (128 bits) from OS CSPRNG formatted as 32 lowercase hex chars.
+    /// Generates 16 random bytes (128 bits) from the OS-seeded thread-local CSPRNG (`rand::rng()`), formatted as 32 lowercase hex chars.
     pub fn generate_random_hex_16() -> String {
         let mut bytes = [0u8; 16];
-        OsRng.fill_bytes(&mut bytes);
+        rand::rng().fill_bytes(&mut bytes);
         hex_lower(&bytes)
     }
 
@@ -2230,10 +2230,55 @@ async fn read_next_rtsp_only<R: tokio::io::AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_base64_standard_padded_alphabet_is_pinned() {
+        use base64::Engine as _;
+        // Bytes chosen to hit both "+" and "/" (STANDARD, not URL_SAFE) and one "=" pad (padded, not NO_PAD).
+        let raw = [0xfbu8, 0xff, 0xfe, 0x01];
+        let enc = base64::engine::general_purpose::STANDARD.encode(raw);
+        assert_eq!(enc, "+//+AQ==");
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(&enc).unwrap(), raw);
+        assert_eq!(
+            crate::auth_gateway::digest::build_basic_authorization("Aladdin", "opensesame"),
+            "Basic QWxhZGRpbjpvcGVuc2VzYW1l"
+        );
+    }
+
     use crate::auth_gateway::digest::{
         build_digest_authorization, compute_digest_response, escape_quoted_header_val,
         parse_www_authenticate_headers, sanitize_header_token, DigestAlgorithm,
     };
+
+    #[test]
+    fn kat_md5_upper_hex_and_digest_variants() {
+        use crate::auth_gateway::digest::md5_upper_hex;
+        // RFC 1321 A.5 "abc", upper-case hex.
+        assert_eq!(md5_upper_hex(b"abc"), "900150983CD24FB0D6963F7D28E17F72");
+        // Dahua RPC2 login HA1 input (nvr_api.rs global.login).
+        assert_eq!(md5_upper_hex(b"admin:Login to NVR4:secret99"), "D3D882771DF8455350C75454248138EE");
+        // Responses pinned with the pre-upgrade code; cross-checked with Python hashlib.
+        let cases = [
+            ("Digest realm=\"Dahua\", nonce=\"abc12345\", qop=\"auth\", algorithm=MD5-sess", "2136957b64ffac2ee1ba31241649e1b2"),
+            ("Digest realm=\"NVR\", nonce=\"n1\", qop=\"auth\", algorithm=SHA-256-sess", "54ffdd33e2cab717df01adf6d04918b7c16e2b6e44c242814832fe2e026e6ed9"),
+            ("Digest realm=\"NVR\", nonce=\"aa11bb22\"", "f9366132209c64e566323bac206300cc"),
+            ("Digest realm=\"NVR\", nonce=\"aa11bb22\", algorithm=SHA-256", "328475c589689f5718b7c3845ac37e254e8f1cf4447247890d0aff21e1ea7f99"),
+        ];
+        for (hdr, want) in cases {
+            let (ch, _) = parse_www_authenticate_headers(&[("WWW-Authenticate".to_string(), hdr.to_string())]);
+            let ch = ch.expect("digest challenge");
+            let got = compute_digest_response(
+                &ch,
+                "admin",
+                "secret",
+                "DESCRIBE",
+                "rtsp://127.0.0.1:554/cam/realmonitor?channel=1&subtype=1",
+                1,
+                "deadbeefcafebabe",
+            );
+            assert_eq!(got, want, "{}", hdr);
+        }
+    }
 
     #[test]
     fn test_digest_rfc2617_md5_and_rfc7616_sha256_vectors() {
