@@ -1435,6 +1435,7 @@ pub struct PlaybackManager {
     pending_seek: Option<(i64, Instant)>,
     last_drag_dispatch_at: Option<Instant>,
     ui_playhead_ms: i64,
+    session_serial: u64,
 
     timeline_cache: Arc<Mutex<TimelineCacheMap>>,
     month_cache: Arc<Mutex<MonthDaysCacheMap>>,
@@ -1477,6 +1478,7 @@ impl PlaybackManager {
             pending_seek: None,
             last_drag_dispatch_at: None,
             ui_playhead_ms: now_ms.saturating_sub(300_000),
+            session_serial: 0,
             timeline_cache: Arc::new(Mutex::new(HashMap::new())),
             month_cache: Arc::new(Mutex::new(HashMap::new())),
             export_state: Arc::new(Mutex::new(ClipExportState::default())),
@@ -1489,6 +1491,11 @@ impl PlaybackManager {
 
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Changes with every opened session and every seek.
+    pub fn session_serial(&self) -> u64 {
+        self.session_serial
     }
 
     pub fn is_sync_2x2(&self) -> bool {
@@ -1889,6 +1896,7 @@ impl PlaybackManager {
         preferred_primary: Option<usize>,
         preserve_pause_and_speed: bool,
     ) {
+        self.session_serial += 1;
         let saved_paused = self.paused;
         let saved_speed = self.speed;
         let saved_eff = self.effective_speed;
@@ -2023,6 +2031,7 @@ impl PlaybackManager {
 
     pub fn seek(&mut self, target_epoch_ms: i64, immediate: bool) {
         let clamped = target_epoch_ms.max(0);
+        self.session_serial += 1;
         self.ui_playhead_ms = clamped;
         self.last_smart_jump_event_start_ms = None;
 

@@ -597,6 +597,87 @@ pub fn layout_spec_for_mode(mode: &str, num_cameras: usize) -> LayoutSpec {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertConfig {
+    pub enabled: bool,
+    pub filter_ivs: bool,
+    pub filter_human_vehicle: bool,
+    pub filter_motion: bool,
+    pub filter_alarm: bool,
+    pub sound_enabled: bool,
+    pub sound_file_path: String,
+    pub sound_line_crossing: String,
+    pub sound_intrusion: String,
+    pub sound_human: String,
+    pub sound_vehicle: String,
+    pub sound_alarm: String,
+    pub sound_motion: String,
+    pub sound_speed_pct: u16,
+    pub sound_cooldown_secs: u64,
+    pub tile_highlight_secs: u64,
+    pub desktop_notifications: bool,
+    pub show_toasts: bool,
+    /// Keep the NVR's own event stream on while home-security notifications are configured.
+    pub nvr_events_with_home_security: bool,
+}
+
+impl Default for AlertConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            filter_ivs: true,
+            filter_human_vehicle: true,
+            filter_motion: false,
+            filter_alarm: true,
+            sound_enabled: true,
+            sound_file_path: String::new(),
+            sound_line_crossing: String::new(),
+            sound_intrusion: String::new(),
+            sound_human: String::new(),
+            sound_vehicle: String::new(),
+            sound_alarm: String::new(),
+            sound_motion: String::new(),
+            sound_speed_pct: 100,
+            sound_cooldown_secs: 10,
+            tile_highlight_secs: 12,
+            desktop_notifications: true,
+            show_toasts: true,
+            nvr_events_with_home_security: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AspectMode {
+    /// Undistorted letterbox/pillarbox framing preserving full camera image
+    Fit,
+    /// Aspect-preserving edge-to-edge center-crop ("cover")
+    #[default]
+    Fill,
+    /// Stretch camera image to fill the entire tile rectangle (no crop, no dark bars)
+    Stretch,
+}
+
+impl AspectMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Fit => Self::Fill,
+            Self::Fill => Self::Stretch,
+            Self::Stretch => Self::Fit,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "16:9 Fit",
+            Self::Fill => "Fill Tile (Center-Crop)",
+            Self::Stretch => "Stretch to Fill",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -610,12 +691,19 @@ pub struct AppConfig {
     pub connection_timeout: u64,
     pub fullscreen_auto_hd: bool,
     pub aspect_fit_16_9: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_mode: Option<AspectMode>,
     pub patrol_interval_secs: u64,
     pub camera_names: BTreeMap<usize, String>,
     pub channel_order: Vec<usize>,
     pub custom_layouts: Vec<CustomLayout>,
     pub saved_views: Vec<SavedView>,
     pub active_view: Option<String>,
+    pub alerts: AlertConfig,
+    /// Alert drawer state, remembered only while home-security is configured.
+    pub alert_panel_open: Option<bool>,
+    /// "Mark all as seen" watermark: home-security items up to this epoch are not pinned.
+    pub home_seen_up_to: f64,
 }
 
 impl Default for AppConfig {
@@ -651,12 +739,16 @@ impl Default for AppConfig {
             connection_timeout: 5,
             fullscreen_auto_hd: false,
             aspect_fit_16_9: false,
+            aspect_mode: None,
             patrol_interval_secs: 8,
             camera_names: BTreeMap::new(),
             channel_order: (1..=12).collect(),
             custom_layouts: Vec::new(),
             saved_views: Vec::new(),
             active_view: None,
+            alerts: AlertConfig::default(),
+            alert_panel_open: None,
+            home_seen_up_to: 0.0,
         }
     }
 }
@@ -680,6 +772,10 @@ pub struct NvrEnvConfig {
     pub default_subtype: u8,
     pub hwaccel_mode: String,
     pub custom_url_template: String,
+    /// Base address of the home-security console; empty turns the integration off.
+    pub home_security_url: String,
+    /// File holding the console access key. Only the path is ever stored here.
+    pub home_security_token_file: String,
 }
 
 impl fmt::Debug for NvrEnvConfig {
@@ -702,6 +798,8 @@ impl fmt::Debug for NvrEnvConfig {
             .field("default_subtype", &self.default_subtype)
             .field("hwaccel_mode", &self.hwaccel_mode)
             .field("custom_url_template", &self.custom_url_template)
+            .field("home_security_configured", &self.home_security_enabled())
+            .field("home_security_token_file", &self.home_security_token_file)
             .finish()
     }
 }
@@ -734,11 +832,17 @@ impl Default for NvrEnvConfig {
             custom_url_template:
                 "rtsp://{user}:{password}@{host}:{port}/cam/realmonitor?channel={channel}&subtype={subtype}"
                     .to_string(),
+            home_security_url: String::new(),
+            home_security_token_file: String::new(),
         }
     }
 }
 
 impl NvrEnvConfig {
+    pub fn home_security_enabled(&self) -> bool {
+        !self.home_security_url.trim().is_empty()
+    }
+
     pub fn is_cloud_p2p_active(&self) -> bool {
         self.use_cloud_p2p && !self.p2p_serial.trim().is_empty()
     }
@@ -1826,6 +1930,12 @@ pub fn load_env_config(path: &Path) -> NvrEnvConfig {
             cfg.custom_url_template = v;
         }
     }
+    if let Some(v) = get_val("HOME_SECURITY_URL", &file_map) {
+        cfg.home_security_url = v.trim().to_string();
+    }
+    if let Some(v) = get_val("HOME_SECURITY_TOKEN_FILE", &file_map) {
+        cfg.home_security_token_file = v.trim().to_string();
+    }
 
     zeroize_env_map(&mut file_map);
     cfg
@@ -1936,7 +2046,9 @@ pub fn save_env_config(path: &Path, cfg: &NvrEnvConfig) -> std::io::Result<()> {
          IP_CAMERA_START_CHANNEL=\"{}\"\n\
          DEFAULT_SUBTYPE=\"{}\"\n\
          HWACCEL_MODE=\"{}\"\n\
-         RTSP_CUSTOM_URL_TEMPLATE=\"{}\"\n",
+         RTSP_CUSTOM_URL_TEMPLATE=\"{}\"\n\
+         HOME_SECURITY_URL=\"{}\"\n\
+         HOME_SECURITY_TOKEN_FILE=\"{}\"\n",
         escape_env_val(&cfg.brand),
         escape_env_val(&cfg.host),
         escape_env_val(&cfg.p2p_serial),
@@ -1951,7 +2063,9 @@ pub fn save_env_config(path: &Path, cfg: &NvrEnvConfig) -> std::io::Result<()> {
         cfg.ip_camera_start_channel,
         cfg.default_subtype,
         escape_env_val(&cfg.hwaccel_mode),
-        escape_env_val(&cfg.custom_url_template)
+        escape_env_val(&cfg.custom_url_template),
+        escape_env_val(&cfg.home_security_url),
+        escape_env_val(&cfg.home_security_token_file)
     );
     let res = write_private_file(path, &content);
     content.zeroize();
@@ -1978,6 +2092,19 @@ impl AppConfig {
         let path = config_file_path();
         let json = serde_json::to_string_pretty(self)?;
         write_private_file(&path, &json)
+    }
+
+    pub fn effective_aspect_mode(&self) -> AspectMode {
+        self.aspect_mode.unwrap_or(if self.aspect_fit_16_9 {
+            AspectMode::Fit
+        } else {
+            AspectMode::Fill
+        })
+    }
+
+    pub fn set_aspect_mode(&mut self, mode: AspectMode) {
+        self.aspect_mode = Some(mode);
+        self.aspect_fit_16_9 = mode == AspectMode::Fit;
     }
 
     pub fn normalize_channels(&mut self) {
@@ -2374,6 +2501,34 @@ mod tests {
     }
 
     #[test]
+    fn test_home_security_settings_roundtrip_and_old_config_loads() {
+        let dir = std::env::temp_dir().join(format!("nvr_hs_cfg_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // A config.json written before this feature: every new field takes its default.
+        let json = dir.join("config.json");
+        fs::write(&json, r#"{"fps_limit": 20, "alerts": {"enabled": true, "sound_cooldown_secs": 3}}"#)
+            .unwrap();
+        let cfg = AppConfig::load_from_path_and_sync(&json, &NvrEnvConfig::default());
+        assert_eq!((cfg.fps_limit, cfg.alerts.sound_cooldown_secs), (20, 3));
+        assert!(!cfg.alerts.nvr_events_with_home_security);
+        assert_eq!((cfg.alert_panel_open, cfg.home_seen_up_to), (None, 0.0));
+
+        // Saving the .env from Settings must keep the two new keys.
+        let env = dir.join(".env");
+        let mut env_cfg = NvrEnvConfig::default();
+        assert!(!env_cfg.home_security_enabled());
+        env_cfg.home_security_url = "http://127.0.0.1:8099".to_string();
+        env_cfg.home_security_token_file = "~/hs key".to_string();
+        save_env_config(&env, &env_cfg).unwrap();
+        let loaded = load_env_config(&env);
+        assert_eq!(loaded.home_security_url, env_cfg.home_security_url);
+        assert_eq!(loaded.home_security_token_file, env_cfg.home_security_token_file);
+        assert!(loaded.home_security_enabled());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_env_escape_and_parse_roundtrip() {
         let raw_pw = "my\"complex\\pass@123\ninjected=1";
         let escaped = escape_env_val(raw_pw);
@@ -2460,6 +2615,8 @@ mod tests {
             default_subtype: 1,
             hwaccel_mode: "auto".to_string(),
             custom_url_template: String::new(),
+            home_security_url: String::new(),
+            home_security_token_file: String::new(),
         };
 
         assert_eq!(
@@ -2979,5 +3136,33 @@ mod tests {
         assert_eq!(reloaded.layout_mode, "auto");
         assert_eq!(reloaded.saved_views[0].layout_mode, "auto");
         assert_eq!(reloaded.active_layout_spec().id, "auto");
+    }
+
+    #[test]
+    fn test_aspect_mode_cycle_and_legacy_config_compatibility() {
+        assert_eq!(AspectMode::Fit.next(), AspectMode::Fill);
+        assert_eq!(AspectMode::Fill.next(), AspectMode::Stretch);
+        assert_eq!(AspectMode::Stretch.next(), AspectMode::Fit);
+
+        // Default config uses Fill
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.effective_aspect_mode(), AspectMode::Fill);
+
+        // Legacy JSON with only aspect_fit_16_9 = true maps to Fit
+        let legacy_fit: AppConfig = serde_json::from_str(r#"{"aspect_fit_16_9": true}"#).unwrap();
+        assert_eq!(legacy_fit.effective_aspect_mode(), AspectMode::Fit);
+
+        // Legacy JSON with only aspect_fit_16_9 = false maps to Fill
+        let legacy_fill: AppConfig =
+            serde_json::from_str(r#"{"aspect_fit_16_9": false}"#).unwrap();
+        assert_eq!(legacy_fill.effective_aspect_mode(), AspectMode::Fill);
+
+        // Setting Stretch persists through JSON roundtrip and keeps legacy bool false
+        cfg.set_aspect_mode(AspectMode::Stretch);
+        assert!(!cfg.aspect_fit_16_9);
+        assert_eq!(cfg.effective_aspect_mode(), AspectMode::Stretch);
+        let json = serde_json::to_string(&cfg).unwrap();
+        let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded.effective_aspect_mode(), AspectMode::Stretch);
     }
 }

@@ -95,6 +95,12 @@ DEFAULT_SUBTYPE="1"            # 1 = Sub-Stream (SD), 0 = Main-Stream (HD)
 HWACCEL_MODE="auto"            # "auto" (VAAPI/NVDEC with CPU fallback) or "software"
 ```
 
+#### Home-security notifications (optional)
+
+Set `HOME_SECURITY_URL="http://host:port"` and `HOME_SECURITY_TOKEN_FILE="/path/to/key"` in `.env`, or fill both under **Settings > Alerts & Audio**. The alert panel then shows the home-security console's notifications (`GET /api/v1/notifications`) instead of NVR events; the NVR event stream stays off unless you tick **Receber também os eventos do NVR**. Only plain `http` is supported, so use it on a trusted network: the access key travels unencrypted.
+
+Click a notification to play that camera's NVR recording from 5 s before the event began, which can be a few minutes before the notification. If the console does not send the event's start (`started`), or it is more than 4 minutes back, playback starts 8 s before the notification (14 s for buses, 105 s for stopped cars). The notification stays in the list, dimmed as seen. **Ao vivo** opens the camera live, and **Voltar às câmeras** closes the recording.
+
 ### 3. Launch or Toggle the Viewer
 
 ```bash

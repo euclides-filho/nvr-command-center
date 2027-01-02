@@ -1,10 +1,18 @@
+use crate::home_security;
+use crate::event_playback::{self, EventPlayback, Phase, Report, Step};
+use crate::home_security_ui::{self, Action, HomeView, PanelFlags, PlaybackCard};
+use crate::alerts::Urgency;
+use crate::alerts::{
+    spawn_audio_file_picker, AlertManager, AlertSoundCategory, AlertStreamStatus,
+    AudioPickerTarget, LiveAlertEvent,
+};
 use crate::auth_gateway::{AuthCircuitBreaker, AuthGateway};
 use crate::config::{
     create_private_file_exclusive, custom_layout_mode_id, custom_layout_name_from_mode,
     ensure_private_dir, expand_tilde, layout_spec_for_mode, merge_slots_in_rect,
     reject_any_symlink_component, resize_custom_grid, resolve_trusted_binary, save_env_config,
-    split_slot_to_unit_cells, uniform_slots, validate_custom_layout, AppConfig, CustomLayout,
-    LayoutSlot, LayoutSpec, NvrEnvConfig, CUSTOM_GRID_MAX_DIM, CUSTOM_GRID_MIN_DIM,
+    split_slot_to_unit_cells, uniform_slots, validate_custom_layout, AppConfig, AspectMode,
+    CustomLayout, LayoutSlot, LayoutSpec, NvrEnvConfig, CUSTOM_GRID_MAX_DIM, CUSTOM_GRID_MIN_DIM,
 };
 use crate::nvr_api::{epoch_ms_to_local_naive, local_naive_to_epoch_ms, NvrHttpClient};
 use crate::p2p::{is_lan_reachable, P2PTunnelManager};
@@ -84,8 +92,8 @@ fn safe_clamp_f32(val: f32, min: f32, max: f32) -> f32 {
     val.clamp(lo, hi)
 }
 
-fn compute_video_rect(tile_rect: Rect, aspect_fit_16_9: bool, tex_w: u32, tex_h: u32) -> Rect {
-    if !aspect_fit_16_9 {
+fn compute_video_rect(tile_rect: Rect, aspect_mode: AspectMode, tex_w: u32, tex_h: u32) -> Rect {
+    if aspect_mode != AspectMode::Fit {
         return tile_rect;
     }
     let avail_w = tile_rect.width().max(1.0);
@@ -129,6 +137,18 @@ fn apply_cover_crop_uv(uv_rect: Rect, target_aspect: f32, source_aspect: f32) ->
         // Tile is taller/narrower than video: preserve full UV height, center-crop UV width
         let keep_w = (uv_w * (target_aspect / cur_phys_aspect)).clamp(1e-4, uv_w);
         Rect::from_center_size(uv_rect.center(), Vec2::new(keep_w, uv_h))
+    }
+}
+
+fn compute_render_uv(
+    uv_rect: Rect,
+    aspect_mode: AspectMode,
+    target_aspect: f32,
+    source_aspect: f32,
+) -> Rect {
+    match aspect_mode {
+        AspectMode::Fit | AspectMode::Stretch => uv_rect,
+        AspectMode::Fill => apply_cover_crop_uv(uv_rect, target_aspect, source_aspect),
     }
 }
 
@@ -387,6 +407,7 @@ enum PillAccent {
     Ice,
     Emerald,
     Amber,
+    Coral,
 }
 
 impl PillAccent {
@@ -398,6 +419,11 @@ impl PillAccent {
                 status_amber_fill(),
                 STATUS_AMBER,
                 Color32::from_rgb(254, 243, 199),
+            ),
+            Self::Coral => (
+                status_coral_fill(),
+                STATUS_CORAL,
+                Color32::from_rgb(254, 202, 202),
             ),
         }
     }
@@ -759,6 +785,7 @@ fn compute_tile_zoom_factor(events: &[egui::Event], touch_zoom: Option<f32>, pin
 enum SettingsTab {
     NvrAndCameras,
     PerformanceAndNames,
+    AlertsAndAudio,
     ShortcutsAndSupport,
 }
 
@@ -905,10 +932,109 @@ fn app_configs_equal_editable(a: &AppConfig, b: &AppConfig) -> bool {
     a.screenshot_dir == b.screenshot_dir
         && a.recording_dir == b.recording_dir
         && a.fullscreen_auto_hd == b.fullscreen_auto_hd
-        && a.aspect_fit_16_9 == b.aspect_fit_16_9
+        && a.effective_aspect_mode() == b.effective_aspect_mode()
         && a.patrol_interval_secs == b.patrol_interval_secs
+        && a.alerts == b.alerts
         && normalized_camera_names(a) == normalized_camera_names(b)
 }
+
+fn alert_side_panel() -> egui::SidePanel {
+    egui::SidePanel::right("nvr_alert_history_panel")
+        .resizable(true)
+        .default_width(300.0)
+        .min_width(240.0)
+        .max_width(440.0)
+        .frame(
+            egui::Frame::none()
+                .fill(GRAPHITE_SURFACE)
+                .stroke(Stroke::new(1.0_f32, hairline_stroke()))
+                .inner_margin(egui::Margin::same(10.0)),
+        )
+}
+
+fn nvr_alert_color(kind: crate::nvr_api::NvrEventKind) -> Color32 {
+    match kind {
+        crate::nvr_api::NvrEventKind::Intrusion | crate::nvr_api::NvrEventKind::Alarm => {
+            STATUS_CORAL
+        }
+        crate::nvr_api::NvrEventKind::Vehicle => STATUS_ICE,
+        _ => STATUS_AMBER,
+    }
+}
+
+/// The NVR channel of a notification, if this wall has it.
+fn valid_channel(channel: Option<usize>, num_cameras: usize) -> Option<usize> {
+    channel.filter(|ch| (1..=num_cameras).contains(ch))
+}
+
+fn home_security_nvr_events_on(cfg: &AppConfig) -> bool {
+    cfg.alerts.enabled && cfg.alerts.nvr_events_with_home_security
+}
+
+fn home_sound_category(kind: home_security::Kind) -> AlertSoundCategory {
+    match kind {
+        home_security::Kind::Person => AlertSoundCategory::Human,
+        home_security::Kind::Car | home_security::Kind::Bus => AlertSoundCategory::Vehicle,
+        home_security::Kind::Animal => AlertSoundCategory::Motion,
+        home_security::Kind::System => AlertSoundCategory::Alarm,
+        home_security::Kind::Other => AlertSoundCategory::Intrusion,
+    }
+}
+
+fn home_sound_urgency(level: home_security::Level) -> Urgency {
+    match level {
+        home_security::Level::Red => Urgency::High,
+        home_security::Level::Yellow => Urgency::Medium,
+        home_security::Level::Blue | home_security::Level::System => Urgency::Low,
+    }
+}
+
+fn start_home_client(
+    env_cfg: &NvrEnvConfig,
+    alert_mgr: &AlertManager,
+    ctx: &egui::Context,
+) -> Option<home_security::Client> {
+    if !env_cfg.home_security_enabled() {
+        return None;
+    }
+    let notifier = alert_mgr.notifier();
+    let sink: home_security::Sink = Box::new(move |alert| {
+        let item = &alert.item;
+        let body = if item.message.is_empty() {
+            &item.camera
+        } else {
+            &item.message
+        };
+        notifier.notify(
+            &item.title,
+            body,
+            home_sound_category(item.kind),
+            home_sound_urgency(item.level),
+            !alert.repeat_only,
+        );
+    });
+    let repaint_ctx = ctx.clone();
+    Some(home_security::Client::start(
+        home_security::Settings {
+            url: env_cfg.home_security_url.clone(),
+            key_file: env_cfg.home_security_token_file.clone(),
+        },
+        home_security::Timing::default(),
+        sink,
+        Box::new(move || repaint_ctx.request_repaint()),
+    ))
+}
+
+#[derive(Debug, Clone)]
+struct ActiveTileAlert {
+    color: Color32,
+    badge: String,
+    started_at: Instant,
+    expires_at: Instant,
+}
+
+const MAX_ALERT_HISTORY: usize = 200;
+type AudioPickerResultSlot = Arc<Mutex<Option<(AudioPickerTarget, Option<String>)>>>;
 
 type SnapshotResultQueue = Arc<Mutex<Vec<Result<(String, PathBuf), String>>>>;
 type TestConnState = Arc<Mutex<Option<(u64, Option<Result<String, String>>)>>>;
@@ -1005,6 +1131,21 @@ pub struct CameraViewerApp {
     lan_ok_streak: u8,
     last_auto_net_switch: Option<Instant>,
     manual_net_override_until: Option<Instant>,
+
+    alert_mgr: AlertManager,
+    alert_history: VecDeque<LiveAlertEvent>,
+    active_tile_alerts: BTreeMap<usize, ActiveTileAlert>,
+    show_alert_drawer: bool,
+    /// Set while home-security is configured.
+    home: Option<home_security::Client>,
+    home_view: HomeView,
+    /// The notification whose recording is open.
+    event_playback: Option<EventPlayback>,
+    /// The drawer shows the NVR's own events instead of the home-security list.
+    show_nvr_events_tab: bool,
+    unread_alert_count: usize,
+    alert_muted: bool,
+    audio_picker_result: AudioPickerResultSlot,
 }
 
 impl CameraViewerApp {
@@ -1082,6 +1223,16 @@ impl CameraViewerApp {
             stream_mgr.set_visible_channels(&vis_chs);
         }
 
+        let alert_mgr = AlertManager::start(
+            Arc::clone(&nvr_http),
+            env_cfg.clone(),
+            app_cfg.alerts.clone(),
+            app_cfg.camera_names.clone(),
+            cc.egui_ctx.clone(),
+        );
+        let home = start_home_client(&env_cfg, &alert_mgr, &cc.egui_ctx);
+        let show_alert_drawer = home.is_some() && app_cfg.alert_panel_open.unwrap_or(true);
+        let home_view = HomeView::new(app_cfg.home_seen_up_to);
         let playback_mgr = PlaybackManager::new(
             env_cfg.clone(),
             p2p_connected,
@@ -1178,6 +1329,17 @@ impl CameraViewerApp {
             lan_ok_streak: 0,
             last_auto_net_switch: None,
             manual_net_override_until: None,
+            alert_mgr,
+            alert_history: VecDeque::with_capacity(64),
+            active_tile_alerts: BTreeMap::new(),
+            show_alert_drawer,
+            home,
+            home_view,
+            event_playback: None,
+            show_nvr_events_tab: false,
+            unread_alert_count: 0,
+            alert_muted: false,
+            audio_picker_result: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1645,6 +1807,26 @@ impl CameraViewerApp {
 
     fn enter_playback_single(&mut self, channel: usize, preserve_playhead: bool) {
         let ch = channel.clamp(1, self.app_cfg.num_cameras.max(1));
+        let start_ms = if preserve_playhead && self.playback_mgr.is_active() {
+            self.playback_mgr.playhead_epoch_ms()
+        } else {
+            self.default_playback_start_ms(ch)
+        };
+        self.enter_playback_at(ch, start_ms);
+
+        let ts_label = epoch_ms_to_local_naive(start_ms).format("%H:%M:%S");
+        self.show_toast_kind(
+            ToastKind::Info,
+            format!(
+                "{} -> 1080p Playback ({})",
+                self.app_cfg.camera_display_name(ch),
+                ts_label
+            ),
+        );
+    }
+
+    /// Opens one camera's recording at a moment, whatever is on screen now.
+    fn enter_playback_at(&mut self, ch: usize, start_ms: i64) {
         self.patrol_active = false;
         self.arrange_mode = false;
         self.dragging_channel = None;
@@ -1653,12 +1835,6 @@ impl CameraViewerApp {
         if self.fullscreen_channel.is_some() {
             self.fullscreen_channel = Some(ch);
         }
-
-        let start_ms = if preserve_playhead && self.playback_mgr.is_active() {
-            self.playback_mgr.playhead_epoch_ms()
-        } else {
-            self.default_playback_start_ms(ch)
-        };
 
         if let Some(tile) = self.tiles.get_mut(&ch) {
             tile.pb_last_uploaded_seq = 0;
@@ -1674,16 +1850,99 @@ impl CameraViewerApp {
         } else {
             self.timeline_ui.recenter_on_playhead(start_ms);
         }
+    }
 
-        let ts_label = epoch_ms_to_local_naive(start_ms).format("%H:%M:%S");
-        self.show_toast_kind(
-            ToastKind::Info,
-            format!(
-                "{} -> 1080p Playback ({})",
-                self.app_cfg.camera_display_name(ch),
-                ts_label
-            ),
-        );
+    /// Plays the recording of a notification; a click while another loads replaces it.
+    fn play_home_item(&mut self, item: &home_security::Item) {
+        let wall_ms = Local::now().timestamp_millis();
+        match event_playback::Target::new(item, self.app_cfg.num_cameras, wall_ms) {
+            Ok(target) => self.open_event_recording(target),
+            Err(why) => self.show_toast_kind(ToastKind::Warning, why),
+        }
+    }
+
+    fn open_event_recording(&mut self, target: event_playback::Target) {
+        let (ch, start_ms) = (target.channel, target.start_ms);
+        // Smart Skip or a leftover speed would run past the event.
+        self.playback_mgr.set_smart_skip_mode(SmartSkipMode::Off);
+        self.playback_mgr.set_speed(1.0);
+        // The last frame of another moment must not pass for this one.
+        if let Some(tile) = self.tiles.get_mut(&ch) {
+            tile.pb_texture = None;
+        }
+        self.enter_playback_at(ch, start_ms);
+        let event_date = epoch_ms_to_local_naive(target.event_ms).date();
+        self.playback_mgr.request_day_timeline(ch, event_date, false);
+        let serial = self.playback_mgr.session_serial();
+        self.event_playback = Some(EventPlayback::new(target, serial, Instant::now()));
+    }
+
+    /// Recorded spans of both days a notification touches, once the NVR listed them.
+    fn event_coverage(&self, target: &event_playback::Target) -> Option<Vec<(i64, i64)>> {
+        let day = |ms| epoch_ms_to_local_naive(ms).date();
+        let mut days = vec![day(target.start_ms), day(target.event_ms)];
+        days.dedup();
+        let mut spans = Vec::new();
+        for date in days {
+            if self.playback_mgr.is_timeline_loading(target.channel, date) {
+                return None;
+            }
+            let index = self.playback_mgr.day_timeline(target.channel, date)?;
+            if !index.api_supported {
+                return None;
+            }
+            spans.extend(index.coverage.iter().map(|s| (s.start_ms, s.end_ms)));
+        }
+        Some(spans)
+    }
+
+    fn tick_event_playback(&mut self) {
+        let Some(mut event) = self.event_playback.take() else {
+            return;
+        };
+        let ch = event.target.channel;
+        // Closed, moved to another camera or seeked by hand: the user took over.
+        if !self.playback_mgr.is_active()
+            || self.playback_mgr.is_sync_2x2()
+            || self.playback_mgr.primary_channel() != Some(ch)
+            || self.playback_mgr.session_serial() != event.serial
+        {
+            return;
+        }
+        let Some(slot) = self.playback_mgr.slot(ch) else {
+            return;
+        };
+        let coverage = if event.wants_coverage() {
+            self.event_coverage(&event.target)
+        } else {
+            None
+        };
+        let error = slot.last_error.lock().ok().and_then(|e| e.clone());
+        let report = Report {
+            status: slot.status(),
+            has_frame: slot.frame_seq.load(Ordering::Acquire) > 0,
+            error: error.as_deref(),
+            coverage: coverage.as_deref(),
+        };
+        let before = event.phase;
+        let step = event.poll(report, Instant::now(), Local::now().timestamp_millis());
+        match step {
+            Some(Step::Reopen) => {
+                // Closing drops cached footage, which may end before the event.
+                self.playback_mgr.close();
+                self.enter_playback_at(ch, event.target.start_ms);
+            }
+            Some(Step::Seek(ms)) => {
+                self.timeline_ui.recenter_on_playhead(ms);
+                self.playback_mgr.seek(ms, true);
+            }
+            None => {}
+        }
+        event.serial = self.playback_mgr.session_serial();
+        if event.phase != before && matches!(event.phase, Phase::Failed(_)) {
+            self.show_toast_kind(ToastKind::Warning, event.text());
+        }
+        self.event_playback = Some(event);
     }
 
     fn enter_playback_sync_2x2(&mut self) {
@@ -2083,11 +2342,30 @@ impl CameraViewerApp {
         }
     }
 
+    fn restart_home_client(&mut self, ctx: &egui::Context) {
+        let was_on = self.home.is_some();
+        // Drop the old client first so two never run at once.
+        self.home = None;
+        self.home_view = HomeView::new(self.app_cfg.home_seen_up_to);
+        self.show_nvr_events_tab = false;
+        self.unread_alert_count = 0;
+        self.active_tile_alerts.clear();
+        self.home = start_home_client(&self.env_cfg, &self.alert_mgr, ctx);
+        if self.home.is_some() && !was_on {
+            self.show_alert_drawer = self.app_cfg.alert_panel_open.unwrap_or(true);
+        }
+    }
+
     fn restart_streams_with_current_env(&mut self) {
         self.auth_gw.circuit_breaker().reset();
         self.reset_tiles_for_restart();
         self.stream_mgr.update_env_and_restart(self.env_cfg.clone());
         self.playback_mgr.update_env(self.env_cfg.clone());
+        self.alert_mgr.update_config(
+            &self.env_cfg,
+            &self.app_cfg.alerts,
+            &self.app_cfg.camera_names,
+        );
         if self.all_paused {
             self.stream_mgr.set_all_paused(true);
         }
@@ -2451,6 +2729,8 @@ impl CameraViewerApp {
         next_app_cfg.custom_layouts = self.app_cfg.custom_layouts.clone();
         next_app_cfg.saved_views = self.app_cfg.saved_views.clone();
         next_app_cfg.active_view = self.app_cfg.active_view.clone();
+        next_app_cfg.alert_panel_open = self.app_cfg.alert_panel_open;
+        next_app_cfg.home_seen_up_to = self.app_cfg.home_seen_up_to;
         next_app_cfg.normalize_channels();
         // Trim and prune blank or unchanged default "Camera N" entries
         next_app_cfg.camera_names = normalized_camera_names(&next_app_cfg);
@@ -2480,11 +2760,26 @@ impl CameraViewerApp {
 
         self.app_cfg = next_app_cfg;
         self.edit_app_cfg = self.app_cfg.clone();
+        self.alert_mgr.update_config(
+            &self.env_cfg,
+            &self.app_cfg.alerts,
+            &self.app_cfg.camera_names,
+        );
         self.show_password = false;
         self.sync_window_title(ctx);
 
+        if self.env_cfg.home_security_url != prev_env.home_security_url
+            || self.env_cfg.home_security_token_file != prev_env.home_security_token_file
+        {
+            self.restart_home_client(ctx);
+        }
+
+        // A home-security-only change must not restart the camera streams.
+        let mut prev_streams = prev_env.clone();
+        prev_streams.home_security_url = self.env_cfg.home_security_url.clone();
+        prev_streams.home_security_token_file = self.env_cfg.home_security_token_file.clone();
         let stream_env_changed =
-            self.env_cfg != prev_env || (p2p_was_halted && self.env_cfg.is_cloud_p2p_active());
+            self.env_cfg != prev_streams || (p2p_was_halted && self.env_cfg.is_cloud_p2p_active());
         if stream_env_changed {
             if self.playback_mgr.is_active() {
                 self.exit_playback_to_live();
@@ -2754,18 +3049,16 @@ impl CameraViewerApp {
         );
     }
 
-    fn toggle_aspect_mode(&mut self) {
-        self.app_cfg.aspect_fit_16_9 = !self.app_cfg.aspect_fit_16_9;
-        self.edit_app_cfg.aspect_fit_16_9 = self.app_cfg.aspect_fit_16_9;
+    fn set_aspect_mode(&mut self, mode: AspectMode) {
+        self.app_cfg.set_aspect_mode(mode);
+        self.edit_app_cfg.set_aspect_mode(mode);
         let _ = self.app_cfg.save();
-        self.show_toast_kind(
-            ToastKind::Info,
-            if self.app_cfg.aspect_fit_16_9 {
-                "Aspect mode: 16:9 Fit"
-            } else {
-                "Aspect mode: Fill Tile (Center-Crop)"
-            },
-        );
+        self.show_toast_kind(ToastKind::Info, format!("Aspect mode: {}", mode.label()));
+    }
+
+    fn cycle_aspect_mode(&mut self) {
+        let next = self.app_cfg.effective_aspect_mode().next();
+        self.set_aspect_mode(next);
     }
 
     fn update_pointer_tracking(&mut self, ctx: &egui::Context) {
@@ -3222,7 +3515,7 @@ impl CameraViewerApp {
             // Shared Aspect & Zen Shortcuts (A, B)
             if bare && !mods.shift {
                 if i.key_pressed(Key::A) {
-                    self.toggle_aspect_mode();
+                    self.cycle_aspect_mode();
                 } else if i.key_pressed(Key::B) {
                     self.zen_mode = !self.zen_mode;
                     if self.zen_mode {
@@ -3916,6 +4209,453 @@ impl CameraViewerApp {
             });
     }
 
+    fn poll_live_alerts(&mut self, ctx: &egui::Context) {
+        // Check if an async native audio file picker finished
+        if let Ok(mut slot) = self.audio_picker_result.lock() {
+            if let Some((target, picked_opt)) = slot.take() {
+                if let Some(path) = picked_opt {
+                    match target {
+                        AudioPickerTarget::DefaultFallback => {
+                            self.edit_app_cfg.alerts.sound_file_path = path;
+                        }
+                        AudioPickerTarget::Category(cat) => {
+                            *cat.config_path_mut(&mut self.edit_app_cfg.alerts) = path;
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        // Expire old camera tile alert highlights
+        let now = Instant::now();
+        self.active_tile_alerts
+            .retain(|_, active| active.expires_at > now);
+        if !self.active_tile_alerts.is_empty() {
+            ctx.request_repaint();
+        }
+
+        // Drain incoming live NVR alerts (already filtered & audio/desktop-notified in background thread)
+        let incoming = self.alert_mgr.drain_events();
+        for ev in incoming {
+            self.record_ui_alert_event(ev);
+            ctx.request_repaint();
+        }
+        self.poll_home_security(ctx);
+    }
+
+    fn poll_home_security(&mut self, ctx: &egui::Context) {
+        let Some(client) = self.home.as_ref() else {
+            return;
+        };
+        self.home_view.accept_images(ctx, client.drain_images());
+        for alert in client.drain_alerts() {
+            if !alert.repeat_only {
+                self.record_home_alert(&alert.item);
+            }
+        }
+    }
+
+    /// Tile highlight, unread counter and toast for a new notification. Sound and desktop
+    /// notification already fired on the polling thread.
+    fn record_home_alert(&mut self, item: &home_security::Item) {
+        let now = Instant::now();
+        let highlight_secs = self.app_cfg.alerts.tile_highlight_secs.clamp(2, 120);
+        if let Some(ch) = valid_channel(item.channel, self.app_cfg.num_cameras) {
+            self.active_tile_alerts.insert(
+                ch,
+                ActiveTileAlert {
+                    color: home_security_ui::level_color(item.level),
+                    badge: item.title.clone(),
+                    started_at: now,
+                    expires_at: now + Duration::from_secs(highlight_secs),
+                },
+            );
+        }
+        if !self.show_alert_drawer {
+            self.unread_alert_count = self.unread_alert_count.saturating_add(1);
+        }
+        if self.app_cfg.alerts.show_toasts {
+            let kind = match item.level {
+                home_security::Level::Red => ToastKind::Error,
+                home_security::Level::Yellow => ToastKind::Warning,
+                _ => ToastKind::Info,
+            };
+            let text = if item.camera.is_empty() {
+                item.title.clone()
+            } else {
+                format!("{} · {}", item.title, item.camera)
+            };
+            self.show_toast_kind(kind, text);
+        }
+    }
+
+    fn focus_camera_from_alert(&mut self, ch: usize) {
+        self.selected_channel = Some(ch);
+        if self.playback_mgr.is_active() {
+            self.exit_playback_to_live();
+        }
+        self.fullscreen_channel = Some(ch);
+        self.stream_mgr
+            .set_fullscreen_focus(Some(ch), self.app_cfg.fullscreen_auto_hd);
+    }
+
+    /// Remembers whether the drawer is open, only while home-security is configured.
+    fn persist_alert_panel_state(&mut self) {
+        if self.home.is_none() || self.app_cfg.alert_panel_open == Some(self.show_alert_drawer) {
+            return;
+        }
+        self.app_cfg.alert_panel_open = Some(self.show_alert_drawer);
+        if let Err(e) = self.app_cfg.save() {
+            eprintln!("could not save the alert panel state: {e}");
+        }
+    }
+
+    fn render_home_panel(&mut self, ctx: &egui::Context) {
+        let Some(client) = self.home.as_ref() else {
+            return;
+        };
+        let snapshot = client.snapshot();
+        let flags = PanelFlags {
+            muted: self.alert_muted,
+            sound_playing: self.alert_mgr.is_sound_playing(),
+            nvr_tab: home_security_nvr_events_on(&self.app_cfg),
+            num_cameras: self.app_cfg.num_cameras,
+            playback: self.event_playback.as_ref().map(|e| PlaybackCard {
+                item_id: e.target.item_id.clone(),
+                title: e.target.title.clone(),
+                text: e.text(),
+                warning: e.is_warning(),
+                can_retry: e.can_retry(),
+                channel: e.target.channel,
+            }),
+        };
+        let view = &mut self.home_view;
+        let actions = alert_side_panel()
+            .show(ctx, |ui| view.show(ui, &snapshot, flags))
+            .inner;
+        for action in actions {
+            match action {
+                Action::Close => self.show_alert_drawer = false,
+                Action::OpenSettings => self.open_settings_modal(SettingsTab::AlertsAndAudio),
+                Action::ToggleMute => {
+                    self.alert_muted = !self.alert_muted;
+                    self.alert_mgr.set_muted(self.alert_muted);
+                }
+                Action::StopSound => self.alert_mgr.stop_sound(),
+                Action::SetRecords(on) => {
+                    if let Some(c) = self.home.as_ref() {
+                        c.set_records(on);
+                    }
+                }
+                Action::FetchImage { id, path } => {
+                    if let Some(c) = self.home.as_ref() {
+                        c.request_image(&id, &path);
+                    }
+                }
+                Action::Play(item) => self.play_home_item(&item),
+                Action::Live(ch) => {
+                    if let Some(ch) = valid_channel(Some(ch), self.app_cfg.num_cameras) {
+                        self.focus_camera_from_alert(ch);
+                    }
+                }
+                Action::RetryPlayback => {
+                    if let Some(event) = self.event_playback.take() {
+                        self.playback_mgr.close();
+                        self.open_event_recording(event.target);
+                    }
+                }
+                Action::ClosePlayback => self.exit_playback_to_live(),
+                Action::SaveSeen(up_to) => {
+                    self.app_cfg.home_seen_up_to = up_to;
+                    if let Err(e) = self.app_cfg.save() {
+                        eprintln!("could not save the seen mark: {e}");
+                    }
+                }
+                Action::ShowNvr => self.show_nvr_events_tab = true,
+            }
+        }
+    }
+
+    fn record_ui_alert_event(&mut self, ev: LiveAlertEvent) {
+        let now = Instant::now();
+        let highlight_secs = self.app_cfg.alerts.tile_highlight_secs.clamp(2, 120);
+        let age_ms = Local::now()
+            .timestamp_millis()
+            .saturating_sub(ev.timestamp_ms);
+        let is_fresh = age_ms < (highlight_secs as i64) * 1000;
+
+        if is_fresh {
+            self.active_tile_alerts.insert(
+                ev.channel,
+                ActiveTileAlert {
+                    color: nvr_alert_color(ev.kind),
+                    badge: ev.summary_badge(),
+                    started_at: now,
+                    expires_at: now + Duration::from_secs(highlight_secs),
+                },
+            );
+        }
+
+        while self.alert_history.len() >= MAX_ALERT_HISTORY {
+            self.alert_history.pop_back();
+        }
+        self.alert_history.push_front(ev.clone());
+        if !self.show_alert_drawer {
+            self.unread_alert_count = self.unread_alert_count.saturating_add(1);
+        }
+
+        if is_fresh && self.app_cfg.alerts.show_toasts {
+            let cam_name = self.app_cfg.camera_display_name(ev.channel);
+            let badge = ev.summary_badge();
+            self.show_toast_kind(ToastKind::Warning, format!("ALERT [{}]: {}", cam_name, badge));
+        }
+    }
+
+    fn simulate_sample_alert(&mut self) {
+        let ch = self
+            .fullscreen_channel
+            .or(self.selected_channel)
+            .unwrap_or(1)
+            .clamp(1, self.app_cfg.num_cameras.max(1));
+        let ev = LiveAlertEvent {
+            id: self.alert_mgr.next_synthetic_id(),
+            timestamp_ms: Local::now().timestamp_millis(),
+            channel: ch,
+            code: "CrossLineDetection".to_string(),
+            kind: crate::nvr_api::NvrEventKind::Intrusion,
+            rule_name: Some("Test Rule".to_string()),
+            object_type: Some("Human".to_string()),
+            action: "Start".to_string(),
+        };
+        self.alert_mgr
+            .trigger_simulated_side_effects(&self.app_cfg.alerts, &ev);
+        self.record_ui_alert_event(ev);
+    }
+
+    fn render_alert_history_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_alert_drawer {
+            return;
+        }
+        self.unread_alert_count = 0;
+
+        let home_on = self.home.is_some();
+        if home_on && !(self.show_nvr_events_tab && home_security_nvr_events_on(&self.app_cfg)) {
+            self.render_home_panel(ctx);
+            return;
+        }
+        // Next to the home-security list this view is pt-BR; alone it is unchanged.
+        let tr = |en: &'static str, pt: &'static str| if home_on { pt } else { en };
+
+        let status = self.alert_mgr.status();
+        let (status_col, mut status_desc) = match &status {
+            AlertStreamStatus::Connected => (STATUS_EMERALD, "Connected (Live Push)".to_string()),
+            AlertStreamStatus::Connecting => (STATUS_AMBER, "Connecting to NVR...".to_string()),
+            AlertStreamStatus::Reconnecting(r) => (STATUS_AMBER, format!("Reconnecting: {}", r)),
+            AlertStreamStatus::AuthError => (STATUS_CORAL, "Auth 401 — check credentials".to_string()),
+            AlertStreamStatus::Unsupported(r) => (STATUS_CORAL, format!("Unsupported: {}", r)),
+            AlertStreamStatus::Disabled => (TEXT_MUTED, "Disabled in Settings".to_string()),
+            AlertStreamStatus::Unconfigured => (TEXT_MUTED, "NVR not configured".to_string()),
+        };
+
+        if home_on {
+            status_desc = match &status {
+                AlertStreamStatus::Connected => "Conectado ao NVR",
+                AlertStreamStatus::Connecting => "Conectando ao NVR...",
+                AlertStreamStatus::Reconnecting(_) => "Reconectando ao NVR",
+                AlertStreamStatus::AuthError => "NVR recusou a senha (401)",
+                AlertStreamStatus::Unsupported(_) => "NVR sem suporte a eventos",
+                AlertStreamStatus::Disabled => "Desligado nos ajustes",
+                AlertStreamStatus::Unconfigured => "NVR não configurado",
+            }
+            .to_string();
+        }
+
+        let mut focus_channel: Option<usize> = None;
+        let mut open_alert_settings = false;
+        let mut do_simulate = false;
+        let mut do_clear = false;
+
+        alert_side_panel()
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr("Live NVR Alerts", "Eventos do NVR"))
+                            .size(13.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("X").on_hover_text(tr("Close Alerts panel", "Fechar o painel")).clicked() {
+                            self.show_alert_drawer = false;
+                        }
+                        if ui
+                            .small_button(tr("Config", "Ajustes"))
+                            .on_hover_text(tr(
+                                "Open Alerts & Audio Settings",
+                                "Abrir os ajustes de alertas e áudio",
+                            ))
+                            .clicked()
+                        {
+                            open_alert_settings = true;
+                        }
+                        if home_on && ui.small_button("Casa").clicked() {
+                            self.show_nvr_events_tab = false;
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 4.0, status_col);
+                    ui.label(RichText::new(status_desc).size(11.0).color(TEXT_SECONDARY));
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let mute_label = if self.alert_muted {
+                        tr("Unmute", "Ativar som")
+                    } else {
+                        tr("Mute", "Silenciar")
+                    };
+                    if draw_pill_button(
+                        ui,
+                        mute_label,
+                        self.alert_muted,
+                        PillAccent::Amber,
+                        true,
+                    )
+                    .on_hover_text(tr("Temporarily mute alert audio", "Silenciar o áudio dos alertas"))
+                    .clicked()
+                    {
+                        self.alert_muted = !self.alert_muted;
+                        self.alert_mgr.set_muted(self.alert_muted);
+                    }
+
+                    if self.alert_mgr.is_sound_playing()
+                        && draw_pill_button(ui, tr("Stop Sound", "Parar som"), true, PillAccent::Coral, false)
+                            .on_hover_text(tr("Stop currently playing alert audio", "Parar o som atual"))
+                            .clicked()
+                    {
+                        self.alert_mgr.stop_sound();
+                    }
+
+                    if ui
+                        .small_button(tr("Test", "Testar"))
+                        .on_hover_text(tr(
+                            "Simulate a Line Crossing alert & play sound",
+                            "Simular um alerta e tocar o som",
+                        ))
+                        .clicked()
+                    {
+                        do_simulate = true;
+                    }
+
+                    if !self.alert_history.is_empty() && ui.small_button(tr("Clear", "Limpar")).clicked() {
+                        do_clear = true;
+                    }
+                });
+
+                ui.separator();
+
+                if self.alert_history.is_empty() {
+                    ui.add_space(18.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(tr("No alerts recorded yet", "Nenhum evento ainda"))
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(tr(
+                                "Line crossing, intrusion, and AI alerts from your NVR will appear here in real time.",
+                                "Os eventos do NVR aparecem aqui em tempo real.",
+                            ))
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("nvr_alert_history_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for ev in &self.alert_history {
+                                let accent = match ev.kind {
+                                    crate::nvr_api::NvrEventKind::Intrusion => STATUS_CORAL,
+                                    crate::nvr_api::NvrEventKind::Human => STATUS_AMBER,
+                                    crate::nvr_api::NvrEventKind::Vehicle => STATUS_ICE,
+                                    crate::nvr_api::NvrEventKind::Alarm => STATUS_CORAL,
+                                    _ => STATUS_VIOLET,
+                                };
+                                let cam_name = self.app_cfg.camera_display_name(ev.channel);
+                                let ts_str = epoch_ms_to_local_naive(ev.timestamp_ms)
+                                    .format("%H:%M:%S")
+                                    .to_string();
+                                let resp = egui::Frame::none()
+                                    .fill(ZINC_ELEVATED)
+                                    .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.45)))
+                                    .rounding(Rounding::same(6.0))
+                                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(cam_name)
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(ts_str)
+                                                            .size(10.5)
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.label(
+                                            RichText::new(ev.summary_badge())
+                                                .size(11.0)
+                                                .color(accent),
+                                        );
+                                    })
+                                    .response
+                                    .interact(Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if resp.on_hover_text(tr("Click to focus this camera", "Clique para ver esta câmera")).clicked() {
+                                    focus_channel = Some(ev.channel);
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+                }
+            });
+
+        if do_clear {
+            self.alert_history.clear();
+            self.active_tile_alerts.clear();
+        }
+        if do_simulate {
+            self.simulate_sample_alert();
+        }
+        if open_alert_settings {
+            self.open_settings_modal(SettingsTab::AlertsAndAudio);
+        }
+        if let Some(ch) = focus_channel {
+            self.focus_camera_from_alert(ch);
+        }
+    }
+
     fn render_top_command_bar(&mut self, ui: &mut Ui) {
         let total = self.app_cfg.num_cameras;
         let in_history = self.playback_mgr.is_active();
@@ -4242,6 +4982,74 @@ impl CameraViewerApp {
                     }
                 }
 
+                // Live NVR Alerts drawer toggle + Stop Sound button when audio is active
+                {
+                    let alert_status = self.alert_mgr.status();
+                    let home_conn = self.home.as_ref().map(|c| c.snapshot().conn);
+                    let home_down = home_conn.as_ref().is_some_and(|c| {
+                        !matches!(
+                            c,
+                            home_security::ConnState::Connected
+                                | home_security::ConnState::Connecting
+                        )
+                    });
+                    let name = if home_conn.is_some() { "Alertas" } else { "Alerts" };
+                    let alert_label = if home_down {
+                        "Alertas (sem conexão)".to_string()
+                    } else if self.unread_alert_count > 0 {
+                        format!("{name} ({})", self.unread_alert_count)
+                    } else if self.alert_muted {
+                        format!("{name} ({})", if home_conn.is_some() { "mudo" } else { "Muted" })
+                    } else {
+                        name.to_string()
+                    };
+                    let alert_accent = if self.unread_alert_count > 0
+                        || home_down
+                        || matches!(alert_status, AlertStreamStatus::AuthError)
+                    {
+                        PillAccent::Coral
+                    } else if matches!(alert_status, AlertStreamStatus::Connected) {
+                        PillAccent::Amber
+                    } else {
+                        PillAccent::Ice
+                    };
+                    let alert_active = self.show_alert_drawer || self.unread_alert_count > 0;
+                    if draw_pill_button(ui, &alert_label, alert_active, alert_accent, !alert_active)
+                        .on_hover_text(if home_conn.is_some() {
+                            "Mostrar ou ocultar os avisos da casa".to_string()
+                        } else {
+                            format!(
+                                "Toggle Live NVR Alerts panel (Status: {})",
+                                alert_status.short_label()
+                            )
+                        })
+                        .clicked()
+                    {
+                        self.show_alert_drawer = !self.show_alert_drawer;
+                        if self.show_alert_drawer {
+                            self.unread_alert_count = 0;
+                        }
+                    }
+
+                    if self.alert_mgr.is_sound_playing()
+                        && draw_pill_button(
+                            ui,
+                            if home_conn.is_some() { "Parar som" } else { "Stop Sound" },
+                            true,
+                            PillAccent::Coral,
+                            false,
+                        )
+                        .on_hover_text(if home_conn.is_some() {
+                            "Parar o som atual"
+                        } else {
+                            "Stop currently playing alert audio"
+                        })
+                            .clicked()
+                    {
+                        self.alert_mgr.stop_sound();
+                    }
+                }
+
                 if draw_pill_button(
                     ui,
                     "?",
@@ -4459,24 +5267,36 @@ impl CameraViewerApp {
                     }
 
                     if !show_aspect_capsule {
+                        let cur_aspect = self.app_cfg.effective_aspect_mode();
                         if ui
-                            .selectable_label(self.app_cfg.aspect_fit_16_9, "Aspect: 16:9 Fit (A)")
+                            .selectable_label(cur_aspect == AspectMode::Fit, "Aspect: 16:9 Fit (A)")
                             .clicked()
-                            && !self.app_cfg.aspect_fit_16_9
+                            && cur_aspect != AspectMode::Fit
                         {
                             ui.memory_mut(|mem| mem.close_popup());
-                            self.toggle_aspect_mode();
+                            self.set_aspect_mode(AspectMode::Fit);
                         }
                         if ui
                             .selectable_label(
-                                !self.app_cfg.aspect_fit_16_9,
+                                cur_aspect == AspectMode::Fill,
                                 "Aspect: Fill Tile (A)",
                             )
                             .clicked()
-                            && self.app_cfg.aspect_fit_16_9
+                            && cur_aspect != AspectMode::Fill
                         {
                             ui.memory_mut(|mem| mem.close_popup());
-                            self.toggle_aspect_mode();
+                            self.set_aspect_mode(AspectMode::Fill);
+                        }
+                        if ui
+                            .selectable_label(
+                                cur_aspect == AspectMode::Stretch,
+                                "Aspect: Stretch (A)",
+                            )
+                            .clicked()
+                            && cur_aspect != AspectMode::Stretch
+                        {
+                            ui.memory_mut(|mem| mem.close_popup());
+                            self.set_aspect_mode(AspectMode::Stretch);
                         }
                         ui.separator();
                     }
@@ -4748,32 +5568,47 @@ impl CameraViewerApp {
                     });
                 }
 
-                // Aspect Mode Segmented Capsule: [ 16:9 | Fill ]
+                // Aspect Mode Segmented Capsule: [ 16:9 | Fill | Stretch ]
                 if show_aspect_capsule {
+                    let cur_aspect = self.app_cfg.effective_aspect_mode();
                     draw_segmented_group(ui, false, |ui| {
                         if draw_segment_item(
                             ui,
                             "16:9",
-                            self.app_cfg.aspect_fit_16_9,
+                            cur_aspect == AspectMode::Fit,
                             PillAccent::Ice,
                         )
                         .on_hover_text("Undistorted 16:9 letterbox/pillarbox framing (A)")
                         .clicked()
-                            && !self.app_cfg.aspect_fit_16_9
+                            && cur_aspect != AspectMode::Fit
                         {
-                            self.toggle_aspect_mode();
+                            self.set_aspect_mode(AspectMode::Fit);
                         }
                         if draw_segment_item(
                             ui,
                             "Fill",
-                            !self.app_cfg.aspect_fit_16_9,
+                            cur_aspect == AspectMode::Fill,
                             PillAccent::Ice,
                         )
                         .on_hover_text("Aspect-preserving edge-to-edge center crop (A)")
                         .clicked()
-                            && self.app_cfg.aspect_fit_16_9
+                            && cur_aspect != AspectMode::Fill
                         {
-                            self.toggle_aspect_mode();
+                            self.set_aspect_mode(AspectMode::Fill);
+                        }
+                        if draw_segment_item(
+                            ui,
+                            "Stretch",
+                            cur_aspect == AspectMode::Stretch,
+                            PillAccent::Ice,
+                        )
+                        .on_hover_text(
+                            "Stretch camera image to fill the entire tile (no crop, no dark bars) (A)",
+                        )
+                        .clicked()
+                            && cur_aspect != AspectMode::Stretch
+                        {
+                            self.set_aspect_mode(AspectMode::Stretch);
                         }
                     });
                 }
@@ -4840,7 +5675,8 @@ impl CameraViewerApp {
                 vp.marquee_drag.is_some(),
             )
         };
-        let video_rect = compute_video_rect(rect, self.app_cfg.aspect_fit_16_9, tex_w, tex_h);
+        let aspect_mode = self.app_cfg.effective_aspect_mode();
+        let video_rect = compute_video_rect(rect, aspect_mode, tex_w, tex_h);
 
         let (live_status, live_status_label, acl_denied, last_frame_epoch_ms) = self
             .stream_mgr
@@ -5543,11 +6379,7 @@ impl CameraViewerApp {
             16.0 / 9.0
         };
         let target_aspect = rect.width().max(1.0) / rect.height().max(1.0);
-        let render_uv = if self.app_cfg.aspect_fit_16_9 {
-            uv_rect
-        } else {
-            apply_cover_crop_uv(uv_rect, target_aspect, src_aspect)
-        };
+        let render_uv = compute_render_uv(uv_rect, aspect_mode, target_aspect, src_aspect);
 
         let pulse = ((ui.input(|i| i.time) * 5.2).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
         let raw_cam_name = self.app_cfg.camera_display_name(channel);
@@ -5905,6 +6737,54 @@ impl CameraViewerApp {
                 FontId::new(11.0, FontFamily::Proportional),
                 TEXT_PRIMARY,
             );
+        }
+
+        // Live NVR Alert Highlight Overlay (pulsing border + top-right badge)
+        if !is_playback {
+            if let Some(active_alert) = self.active_tile_alerts.get(&channel) {
+                let now = Instant::now();
+                if now < active_alert.expires_at {
+                    let elapsed_s = now.duration_since(active_alert.started_at).as_secs_f32();
+                    let pulse = 0.55 + 0.45 * (elapsed_s * 5.0).sin().abs();
+                    let alert_col = active_alert.color;
+                    painter.rect_stroke(
+                        rect.shrink(1.5),
+                        Rounding::same(6.0),
+                        Stroke::new(3.0_f32, alert_col.gamma_multiply(pulse)),
+                    );
+                    if rect.width() >= 150.0 && rect.height() >= 70.0 {
+                        let badge_txt = if self.home.is_some() {
+                            format!("ALERTA · {}", active_alert.badge)
+                        } else {
+                            format!("ALERT · {}", active_alert.badge)
+                        };
+                        let b_font = FontId::new(11.0, FontFamily::Proportional);
+                        let b_gal = painter.layout_no_wrap(badge_txt, b_font, Color32::WHITE);
+                        let b_w = (b_gal.size().x + 14.0).min((rect.width() - 16.0).max(60.0));
+                        let b_h = 20.0;
+                        let b_rect = Rect::from_min_size(
+                            Pos2::new(hud_bounds_rect.max.x - b_w - 8.0, hud_bounds_rect.min.y + 8.0),
+                            Vec2::new(b_w, b_h),
+                        );
+                        painter.rect_filled(
+                            b_rect,
+                            Rounding::same(10.0),
+                            Color32::from_rgba_unmultiplied(
+                                alert_col.r(),
+                                alert_col.g(),
+                                alert_col.b(),
+                                (200.0 + 45.0 * pulse) as u8,
+                            ),
+                        );
+                        painter.galley(
+                            Pos2::new(b_rect.min.x + 7.0, b_rect.center().y - b_gal.size().y * 0.5),
+                            b_gal,
+                            Color32::WHITE,
+                        );
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
         }
 
         // Subtle Shutter Flash Overlay when snapshot captured
@@ -6388,7 +7268,7 @@ impl CameraViewerApp {
                 live_tex.as_ref(),
                 live_tw,
                 live_th,
-                self.app_cfg.aspect_fit_16_9,
+                self.app_cfg.effective_aspect_mode(),
                 pip_live_status,
                 pip_hovered_pos,
                 pip_clicked_pos,
@@ -7250,7 +8130,7 @@ impl CameraViewerApp {
                                 &[
                                     (&["B"], "Borderless Zen Wall (top/bottom edge peek)"),
                                     (&["F11"], "OS Monitor Fullscreen (floating auto-hide)"),
-                                    (&["A"], "Toggle 16:9 Fit vs Center-Crop Fill"),
+                                    (&["A"], "Cycle Aspect Mode (16:9 Fit / Fill / Stretch)"),
                                     (&["C", "Ctrl+S"], "Save PNG Snapshot (+ Shutter Flash)"),
                                     (&["M"], "Toggle Patrol Mode (holds while zoomed)"),
                                     (&["Space", "K", "P"], "Pause / Resume Live or Playback"),
@@ -7329,8 +8209,13 @@ impl CameraViewerApp {
                     );
                     ui.selectable_value(
                         &mut self.settings_tab,
+                        SettingsTab::AlertsAndAudio,
+                        "3. Alerts & Audio",
+                    );
+                    ui.selectable_value(
+                        &mut self.settings_tab,
                         SettingsTab::ShortcutsAndSupport,
-                        "3. About & Shortcuts",
+                        "4. About & Shortcuts",
                     );
                 });
                 if self.settings_tab != SettingsTab::NvrAndCameras {
@@ -7686,10 +8571,29 @@ impl CameraViewerApp {
                                     ui.end_row();
 
                                     ui.label("Aspect Framing:");
-                                    ui.checkbox(
-                                        &mut self.edit_app_cfg.aspect_fit_16_9,
-                                        "Preserve full 16:9 frame inside tiles (uncheck for center-crop Fill) (A)",
-                                    );
+                                    let mut edit_aspect = self.edit_app_cfg.effective_aspect_mode();
+                                    egui::ComboBox::from_id_salt("aspect_mode_combo")
+                                        .selected_text(edit_aspect.label())
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut edit_aspect,
+                                                AspectMode::Fit,
+                                                "16:9 Fit (letterbox/pillarbox, no crop)",
+                                            );
+                                            ui.selectable_value(
+                                                &mut edit_aspect,
+                                                AspectMode::Fill,
+                                                "Fill Tile (aspect-preserving center-crop)",
+                                            );
+                                            ui.selectable_value(
+                                                &mut edit_aspect,
+                                                AspectMode::Stretch,
+                                                "Stretch to Fill (fill entire tile, no crop or dark bars)",
+                                            );
+                                        });
+                                    if edit_aspect != self.edit_app_cfg.effective_aspect_mode() {
+                                        self.edit_app_cfg.set_aspect_mode(edit_aspect);
+                                    }
                                     ui.end_row();
 
                                     ui.label("Patrol Cycle Interval (sec):");
@@ -7784,6 +8688,305 @@ impl CameraViewerApp {
                                 });
                         }
 
+                        SettingsTab::AlertsAndAudio => {
+                            let status = self.alert_mgr.status();
+                            ui.label(
+                                RichText::new("Real-Time NVR Event Alerts")
+                                    .strong()
+                                    .size(13.0)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Listener status: {} (Dahua eventManager.cgi / Hikvision ISAPI)",
+                                    status.short_label()
+                                ))
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                            );
+                            ui.add_space(6.0);
+
+                            ui.checkbox(
+                                &mut self.edit_app_cfg.alerts.enabled,
+                                "Enable live NVR event alerts",
+                            );
+
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Avisos da casa (home-security)")
+                                    .strong()
+                                    .size(12.0)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label("Endereço (http://host:porta):");
+                                ui.text_edit_singleline(&mut self.edit_env_cfg.home_security_url);
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Arquivo com a chave de acesso:");
+                                ui.text_edit_singleline(
+                                    &mut self.edit_env_cfg.home_security_token_file,
+                                );
+                            });
+                            let home_on = self.edit_env_cfg.home_security_enabled();
+                            if home_on {
+                                if let Err(why) = home_security::parse_base_url(
+                                    &self.edit_env_cfg.home_security_url,
+                                ) {
+                                    ui.colored_label(STATUS_CORAL, why);
+                                }
+                                ui.add_enabled(
+                                    self.edit_app_cfg.alerts.enabled,
+                                    egui::Checkbox::new(
+                                        &mut self.edit_app_cfg.alerts.nvr_events_with_home_security,
+                                        "Receber também os eventos do NVR",
+                                    ),
+                                );
+                            }
+                            ui.separator();
+
+                            ui.add_enabled_ui(self.edit_app_cfg.alerts.enabled || home_on, |ui| {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Event Filters (Trigger on)")
+                                        .strong()
+                                        .size(12.0)
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.checkbox(
+                                    &mut self.edit_app_cfg.alerts.filter_ivs,
+                                    "Perimeter / IVS (Line Crossing, Tripwire, Intrusion / Region)",
+                                );
+                                ui.checkbox(
+                                    &mut self.edit_app_cfg.alerts.filter_human_vehicle,
+                                    "AI Human, Vehicle & Face Detection",
+                                );
+                                ui.checkbox(
+                                    &mut self.edit_app_cfg.alerts.filter_alarm,
+                                    "Local Alarm, Audio Anomaly & Video Loss",
+                                );
+                                ui.checkbox(
+                                    &mut self.edit_app_cfg.alerts.filter_motion,
+                                    "Generic Video Motion (can be noisy)",
+                                );
+
+                                ui.separator();
+                                ui.label(
+                                    RichText::new("Audio Alerts (Per-Event Sounds & Custom Files)")
+                                        .strong()
+                                        .size(12.0)
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.checkbox(
+                                    &mut self.edit_app_cfg.alerts.sound_enabled,
+                                    "Play sound when an alert triggers",
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Each event type has its own distinct built-in chime. Assign any custom .mp3/.wav/.ogg/.flac file below to override it.",
+                                    )
+                                    .size(11.0)
+                                    .color(TEXT_SECONDARY),
+                                );
+                                ui.add_space(4.0);
+
+                                let mut test_play_err: Option<String> = None;
+                                egui::Grid::new("per_event_sound_grid")
+                                    .num_columns(5)
+                                    .spacing([6.0, 5.0])
+                                    .show(ui, |ui| {
+                                        for cat in AlertSoundCategory::ALL {
+                                            ui.label(
+                                                RichText::new(cat.label())
+                                                    .size(11.5)
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            let path_buf =
+                                                cat.config_path_mut(&mut self.edit_app_cfg.alerts);
+                                            ui.add(
+                                                egui::TextEdit::singleline(path_buf)
+                                                    .desired_width(215.0)
+                                                    .hint_text("Distinct built-in chime (or default)"),
+                                            );
+                                            let cur_path = path_buf.clone();
+                                            if ui
+                                                .button("Browse...")
+                                                .on_hover_text(format!(
+                                                    "Pick custom audio file for {}",
+                                                    cat.label()
+                                                ))
+                                                .clicked()
+                                            {
+                                                spawn_audio_file_picker(
+                                                    AudioPickerTarget::Category(cat),
+                                                    cur_path.clone(),
+                                                    Arc::clone(&self.audio_picker_result),
+                                                );
+                                            }
+                                            if ui
+                                                .button("Test")
+                                                .on_hover_text(format!(
+                                                    "Play {} sound now",
+                                                    cat.label()
+                                                ))
+                                                .clicked()
+                                            {
+                                                if let Err(err) = self
+                                                    .alert_mgr
+                                                    .play_for_category(&self.edit_app_cfg.alerts, cat)
+                                                {
+                                                    test_play_err = Some(err);
+                                                }
+                                            }
+                                            if !cat.config_path(&self.edit_app_cfg.alerts).is_empty()
+                                            {
+                                                if ui.button("Clear").clicked() {
+                                                    cat.config_path_mut(
+                                                        &mut self.edit_app_cfg.alerts,
+                                                    )
+                                                    .clear();
+                                                }
+                                            } else {
+                                                ui.label("");
+                                            }
+                                            ui.end_row();
+                                        }
+
+                                        // Global fallback row
+                                        ui.label(
+                                            RichText::new("Default Fallback")
+                                                .size(11.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.edit_app_cfg.alerts.sound_file_path,
+                                            )
+                                            .desired_width(215.0)
+                                            .hint_text("Optional fallback file for unset events"),
+                                        );
+                                        if ui
+                                            .button("Browse...")
+                                            .on_hover_text(
+                                                "Pick default fallback audio file (.mp3, .wav, .ogg, .flac)",
+                                            )
+                                            .clicked()
+                                        {
+                                            spawn_audio_file_picker(
+                                                AudioPickerTarget::DefaultFallback,
+                                                self.edit_app_cfg.alerts.sound_file_path.clone(),
+                                                Arc::clone(&self.audio_picker_result),
+                                            );
+                                        }
+                                        if ui
+                                            .button("Test")
+                                            .on_hover_text("Play default fallback sound")
+                                            .clicked()
+                                        {
+                                            if let Err(err) = self.alert_mgr.play_with_category(
+                                                &self.edit_app_cfg.alerts.sound_file_path,
+                                                None,
+                                                self.edit_app_cfg.alerts.sound_speed_pct,
+                                            ) {
+                                                test_play_err = Some(err);
+                                            }
+                                        }
+                                        if !self.edit_app_cfg.alerts.sound_file_path.is_empty() {
+                                            if ui.button("Clear").clicked() {
+                                                self.edit_app_cfg.alerts.sound_file_path.clear();
+                                            }
+                                        } else {
+                                            ui.label("");
+                                        }
+                                        ui.end_row();
+                                    });
+
+                                if let Some(err) = test_play_err {
+                                    self.show_toast_kind(
+                                        ToastKind::Error,
+                                        format!("Audio test failed: {}", err),
+                                    );
+                                }
+
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if self.alert_mgr.is_sound_playing()
+                                        && ui.button("Stop Sound").clicked()
+                                    {
+                                        self.alert_mgr.stop_sound();
+                                    }
+                                    if ui
+                                        .button("Simulate Alert")
+                                        .on_hover_text("Trigger a sample Line Crossing alert on the active camera")
+                                        .clicked()
+                                    {
+                                        self.simulate_sample_alert();
+                                    }
+                                });
+
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Audio playback speed:");
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.edit_app_cfg.alerts.sound_speed_pct,
+                                            50..=200,
+                                        )
+                                        .step_by(5.0)
+                                        .custom_formatter(|v, _| format!("{:.2}x", v / 100.0)),
+                                    );
+                                    for (lbl, pct) in [
+                                        ("1.0x", 100u16),
+                                        ("1.25x", 125u16),
+                                        ("1.5x", 150u16),
+                                        ("2.0x", 200u16),
+                                    ] {
+                                        let active = self.edit_app_cfg.alerts.sound_speed_pct == pct;
+                                        if ui.selectable_label(active, lbl).clicked() {
+                                            self.edit_app_cfg.alerts.sound_speed_pct = pct;
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Sound cooldown (seconds):");
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.edit_app_cfg.alerts.sound_cooldown_secs,
+                                            0..=120,
+                                        )
+                                        .suffix("s"),
+                                    );
+                                });
+
+                                ui.separator();
+                                ui.label(
+                                    RichText::new("Visual & Desktop Notifications")
+                                        .strong()
+                                        .size(12.0)
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label("Camera tile highlight duration:");
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.edit_app_cfg.alerts.tile_highlight_secs,
+                                            3..=60,
+                                        )
+                                        .suffix("s"),
+                                    );
+                                });
+                                ui.checkbox(
+                                    &mut self.edit_app_cfg.alerts.show_toasts,
+                                    "Show in-app alert toast banners",
+                                );
+                                ui.checkbox(
+                                    &mut self.edit_app_cfg.alerts.desktop_notifications,
+                                    "Send Linux desktop notifications (notify-send)",
+                                );
+                            });
+                        }
                         SettingsTab::ShortcutsAndSupport => {
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -8775,6 +9978,9 @@ impl eframe::App for CameraViewerApp {
         // Poll background PNG snapshots, Test Connection, and Auto-Scan completions
         self.poll_background_jobs();
 
+        // Poll real-time NVR alerts (runs even when minimized so sound & OS notifications still fire)
+        self.poll_live_alerts(ctx);
+
         // Automatic LAN <-> Cloud P2P failover when the local route to the NVR drops or returns
         self.tick_network_failover(ctx);
 
@@ -8895,6 +10101,7 @@ impl eframe::App for CameraViewerApp {
             }
         }
 
+        self.tick_event_playback();
         self.update_gpu_textures(ctx);
 
         // Render Event Drawer (SidePanel::right) BEFORE floating Top Bar & floating Timeline Dock
@@ -8998,6 +10205,9 @@ impl eframe::App for CameraViewerApp {
         // Zero layout jump: wall_margin stays 0.0 permanently in Zen / OS Fullscreen!
         let wall_margin = if floating_chrome { 0.0 } else { 5.0 };
         self.hovered_channel = None;
+
+        self.render_alert_history_panel(ctx);
+        self.persist_alert_panel_state();
 
         egui::CentralPanel::default()
             .frame(
@@ -9632,13 +10842,13 @@ fn select_top_bar_center_capsules(
     let grid_min_w = if is_fullscreen_live { 325.0 } else { 270.0 };
     let sd_hd_min_w = if is_fullscreen_live { 395.0 } else { 340.0 };
     let aspect_min_w = if in_history {
-        365.0
+        420.0
     } else if is_fullscreen_live {
-        490.0
+        545.0
     } else {
-        435.0
+        490.0
     };
-    let patrol_min_w = if is_fullscreen_live { 555.0 } else { 500.0 };
+    let patrol_min_w = if is_fullscreen_live { 610.0 } else { 555.0 };
 
     let show_grid = avail_center_w >= grid_min_w;
     let show_sd_hd = !in_history && avail_center_w >= sd_hd_min_w;
@@ -9907,13 +11117,20 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_video_rect_16_9_fit_vs_fill() {
+    fn test_compute_video_rect_16_9_fit_vs_fill_vs_stretch() {
         let wide_tile = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(400.0, 180.0));
-        // Fill mode returns exact tile rect
-        assert_eq!(compute_video_rect(wide_tile, false, 1280, 720), wide_tile);
+        // Fill and Stretch modes return exact tile rect (no letterbox/pillarbox bars)
+        assert_eq!(
+            compute_video_rect(wide_tile, AspectMode::Fill, 1280, 720),
+            wide_tile
+        );
+        assert_eq!(
+            compute_video_rect(wide_tile, AspectMode::Stretch, 1280, 720),
+            wide_tile
+        );
 
         // 16:9 Fit inside wider tile -> pillarboxed (height = 180, width = 320, centered)
-        let fit_wide = compute_video_rect(wide_tile, true, 1280, 720);
+        let fit_wide = compute_video_rect(wide_tile, AspectMode::Fit, 1280, 720);
         assert!((fit_wide.width() - 320.0).abs() < 1e-4);
         assert!((fit_wide.height() - 180.0).abs() < 1e-4);
         assert!((fit_wide.center().x - wide_tile.center().x).abs() < 1e-4);
@@ -9921,10 +11138,36 @@ mod tests {
 
         // 16:9 Fit inside taller tile -> letterboxed (width = 320, height = 180, centered)
         let tall_tile = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(320.0, 260.0));
-        let fit_tall = compute_video_rect(tall_tile, true, 0, 0);
+        let fit_tall = compute_video_rect(tall_tile, AspectMode::Fit, 0, 0);
         assert!((fit_tall.width() - 320.0).abs() < 1e-4);
         assert!((fit_tall.height() - 180.0).abs() < 1e-4);
         assert!((fit_tall.center().y - 130.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_compute_render_uv_stretch_preserves_full_frame_without_crop() {
+        let full_uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+        let src_16_9 = 16.0 / 9.0;
+
+        // Square 1:1 tile in Stretch mode keeps full uncropped UV (0..1)
+        let stretch_square = compute_render_uv(full_uv, AspectMode::Stretch, 1.0, src_16_9);
+        assert_eq!(stretch_square, full_uv);
+
+        // Ultra-wide tile in Stretch mode keeps full uncropped UV (0..1)
+        let stretch_wide = compute_render_uv(full_uv, AspectMode::Stretch, 32.0 / 9.0, src_16_9);
+        assert_eq!(stretch_wide, full_uv);
+
+        // Digital zoom sub-UV in Stretch mode is preserved verbatim (no cover-crop distortion)
+        let zoomed = Rect::from_min_max(Pos2::new(0.25, 0.25), Pos2::new(0.75, 0.75));
+        assert_eq!(
+            compute_render_uv(zoomed, AspectMode::Stretch, 1.0, src_16_9),
+            zoomed
+        );
+
+        // Fill mode still applies cover crop on mismatched aspect ratios
+        let fill_square = compute_render_uv(full_uv, AspectMode::Fill, 1.0, src_16_9);
+        assert!(fill_square.width() < 0.6);
+        assert!((fill_square.height() - 1.0).abs() < 1e-5);
     }
 
     #[test]
@@ -9987,6 +11230,22 @@ mod tests {
             resolve_live_target_channel(None, None, None, true, &order),
             Some(1)
         );
+    }
+
+    #[test]
+    fn test_home_security_channel_and_sound_mapping() {
+        assert_eq!(valid_channel(Some(3), 12), Some(3));
+        assert_eq!(valid_channel(Some(0), 12), None);
+        assert_eq!(valid_channel(Some(13), 12), None);
+        assert_eq!(valid_channel(None, 12), None);
+        use home_security::Kind;
+        assert_eq!(home_sound_category(Kind::Person), AlertSoundCategory::Human);
+        assert_eq!(home_sound_category(Kind::Bus), AlertSoundCategory::Vehicle);
+        assert_eq!(home_sound_category(Kind::Animal), AlertSoundCategory::Motion);
+        assert_eq!(home_sound_category(Kind::System), AlertSoundCategory::Alarm);
+        assert_eq!(home_sound_urgency(home_security::Level::Red), Urgency::High);
+        assert_eq!(home_sound_urgency(home_security::Level::Yellow), Urgency::Medium);
+        assert_eq!(home_sound_urgency(home_security::Level::System), Urgency::Low);
     }
 
     #[test]
@@ -10247,9 +11506,9 @@ mod tests {
             select_top_bar_center_capsules(600.0, false, false),
             (true, true, true, true)
         );
-        // Drop Patrol first, then [16:9 | Fill], then [SD | HD], then [Grid | Single], preserving [Live | History]
+        // Drop Patrol first, then [16:9 | Fill | Stretch], then [SD | HD], then [Grid | Single], preserving [Live | History]
         assert_eq!(
-            select_top_bar_center_capsules(460.0, false, false),
+            select_top_bar_center_capsules(510.0, false, false),
             (true, true, true, false)
         );
         assert_eq!(
@@ -10267,7 +11526,7 @@ mod tests {
 
         // In History mode, SD/HD and Patrol are always hidden, Grid + Aspect progressively drop on narrow width
         assert_eq!(
-            select_top_bar_center_capsules(400.0, true, false),
+            select_top_bar_center_capsules(440.0, true, false),
             (true, false, true, false)
         );
         assert_eq!(

@@ -484,6 +484,28 @@ impl NvrHttpClient {
         .map(|n| n as usize)
     }
 
+    /// Opens a long-lived authenticated HTTP event stream (e.g. Dahua `eventManager.cgi`
+    /// or Hikvision `/ISAPI/Event/notification/alertStream`), reusing Digest Auth caching
+    /// and the shared `AuthCircuitBreaker`.
+    pub async fn open_event_stream(
+        &self,
+        env_cfg: &NvrEnvConfig,
+        path_and_query: &str,
+        abort_flag: Option<&AtomicBool>,
+    ) -> Result<(BufReader<TcpStream>, bool), String> {
+        if self.circuit_breaker.is_tripped() {
+            return Err("Authentication locked after HTTP 401".to_string());
+        }
+        let target = HttpTarget::from_env(env_cfg)?;
+        match self
+            .open_authenticated_stream(&target, "GET", path_and_query, abort_flag)
+            .await?
+        {
+            Some((reader, framing)) => Ok((reader, framing == BodyFraming::Chunked)),
+            None => Err("Event stream endpoint returned no data".to_string()),
+        }
+    }
+
     fn get_cached_auth_header(
         &self,
         target: &HttpTarget,
@@ -3102,7 +3124,7 @@ fn extract_date_from_filepath(file_path: &str) -> Option<NaiveDate> {
     None
 }
 
-fn classify_event_token(tok: &str) -> Option<NvrEventKind> {
+pub(crate) fn classify_event_token(tok: &str) -> Option<NvrEventKind> {
     let lower = tok.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return None;

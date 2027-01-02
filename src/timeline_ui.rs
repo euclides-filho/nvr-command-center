@@ -1,4 +1,4 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, AspectMode};
 use crate::nvr_api::{
     epoch_ms_to_local_naive, local_naive_to_epoch_ms, DayTimelineIndex, NvrEventKind, RecordedSpan,
 };
@@ -4731,7 +4731,7 @@ pub fn render_live_pip_overlay(
     live_texture: Option<&TextureHandle>,
     tex_w: u32,
     tex_h: u32,
-    aspect_fit_16_9: bool,
+    aspect_mode: AspectMode,
     live_status: StreamStatus,
     hovered_pos: Option<Pos2>,
     clicked_pos: Option<Pos2>,
@@ -4781,29 +4781,36 @@ pub fn render_live_pip_overlay(
         let dst_h = inner_video_rect.height().max(1.0);
         let dst_aspect = dst_w / dst_h;
 
-        let (draw_rect, uv_rect) = if aspect_fit_16_9 {
-            // Letterbox / pillarbox inside inner_video_rect preserving exact source aspect ratio
-            let (fit_w, fit_h) = if src_aspect > dst_aspect {
-                (dst_w, (dst_w / src_aspect).max(1.0))
-            } else {
-                ((dst_h * src_aspect).max(1.0), dst_h)
-            };
-            (
-                Rect::from_center_size(inner_video_rect.center(), Vec2::new(fit_w, fit_h)),
+        let (draw_rect, uv_rect) = match aspect_mode {
+            AspectMode::Fit => {
+                // Letterbox / pillarbox inside inner_video_rect preserving exact source aspect ratio
+                let (fit_w, fit_h) = if src_aspect > dst_aspect {
+                    (dst_w, (dst_w / src_aspect).max(1.0))
+                } else {
+                    ((dst_h * src_aspect).max(1.0), dst_h)
+                };
+                (
+                    Rect::from_center_size(inner_video_rect.center(), Vec2::new(fit_w, fit_h)),
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                )
+            }
+            AspectMode::Fill => {
+                // Aspect-preserving center-crop UV (never stretches non-16:9 streams!)
+                let uv = if src_aspect > dst_aspect {
+                    let vis_frac = (dst_aspect / src_aspect).clamp(0.05, 1.0);
+                    let margin_u = 0.5 * (1.0 - vis_frac);
+                    Rect::from_min_max(Pos2::new(margin_u, 0.0), Pos2::new(1.0 - margin_u, 1.0))
+                } else {
+                    let vis_frac = (src_aspect / dst_aspect).clamp(0.05, 1.0);
+                    let margin_v = 0.5 * (1.0 - vis_frac);
+                    Rect::from_min_max(Pos2::new(0.0, margin_v), Pos2::new(1.0, 1.0 - margin_v))
+                };
+                (inner_video_rect, uv)
+            }
+            AspectMode::Stretch => (
+                inner_video_rect,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            )
-        } else {
-            // Aspect-preserving center-crop UV (never stretches non-16:9 streams!)
-            let uv = if src_aspect > dst_aspect {
-                let vis_frac = (dst_aspect / src_aspect).clamp(0.05, 1.0);
-                let margin_u = 0.5 * (1.0 - vis_frac);
-                Rect::from_min_max(Pos2::new(margin_u, 0.0), Pos2::new(1.0 - margin_u, 1.0))
-            } else {
-                let vis_frac = (src_aspect / dst_aspect).clamp(0.05, 1.0);
-                let margin_v = 0.5 * (1.0 - vis_frac);
-                Rect::from_min_max(Pos2::new(0.0, margin_v), Pos2::new(1.0, 1.0 - margin_v))
-            };
-            (inner_video_rect, uv)
+            ),
         };
 
         painter.image(tex.id(), draw_rect, uv_rect, Color32::WHITE);
