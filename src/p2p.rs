@@ -355,12 +355,26 @@ fn format_proc_ipv6_endpoint(ip: std::net::Ipv6Addr, port: u16) -> String {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcTcpLookup {
+    Uid(libc::uid_t),
+    NotFound,
+    PermissionDenied,
+}
+
+#[cfg(target_os = "linux")]
 fn lookup_proc_tcp_uid(
     proc_path: &str,
     expected_client: &str,
     expected_server: &str,
-) -> Option<libc::uid_t> {
-    let proc_tcp = std::fs::read_to_string(proc_path).ok()?;
+) -> ProcTcpLookup {
+    let proc_tcp = match std::fs::read_to_string(proc_path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return ProcTcpLookup::PermissionDenied;
+        }
+        Err(_) => return ProcTcpLookup::NotFound,
+    };
     for line in proc_tcp.lines().skip(1) {
         let mut cols = line.split_whitespace();
         let _slot = cols.next();
@@ -377,10 +391,37 @@ fn lookup_proc_tcp_uid(
             let _ = cols.next();
             let _ = cols.next();
             let _ = cols.next();
-            return cols.next().and_then(|s| s.parse::<libc::uid_t>().ok());
+            return cols
+                .next()
+                .and_then(|s| s.parse::<libc::uid_t>().ok())
+                .map_or(ProcTcpLookup::NotFound, ProcTcpLookup::Uid);
         }
     }
-    None
+    ProcTcpLookup::NotFound
+}
+
+#[cfg(target_os = "linux")]
+fn decide_loopback_peer_from_proc(
+    v4_lookup: Option<ProcTcpLookup>,
+    v6_lookup: ProcTcpLookup,
+    my_uid: libc::uid_t,
+    in_snap: bool,
+) -> bool {
+    if let Some(ProcTcpLookup::Uid(uid)) = v4_lookup {
+        return uid == my_uid;
+    }
+    if let ProcTcpLookup::Uid(uid) = v6_lookup {
+        return uid == my_uid;
+    }
+    // Under strict Snap AppArmor confinement, /proc/<pid>/net/tcp* returns EACCES without
+    // manual network-observe. Only fall back to loopback when SNAP is set and reads were denied.
+    let denied_all = match v4_lookup {
+        Some(v4) => {
+            v4 == ProcTcpLookup::PermissionDenied && v6_lookup == ProcTcpLookup::PermissionDenied
+        }
+        None => v6_lookup == ProcTcpLookup::PermissionDenied,
+    };
+    in_snap && denied_all
 }
 
 fn verify_same_uid_peer(stream: &tokio::net::TcpStream, peer_addr: SocketAddr) -> bool {
@@ -409,8 +450,11 @@ fn verify_same_uid_peer(stream: &tokio::net::TcpStream, peer_addr: SocketAddr) -
             return cred.uid == my_uid;
         }
 
+        let in_snap = std::env::var_os("SNAP").is_some();
+
         // On Linux AF_INET/AF_INET6 TCP sockets, sk_peer_cred is unset (uid == uid_t::MAX);
-        // verify the client's kernel socket UID from /proc/net/tcp and /proc/net/tcp6, failing CLOSED.
+        // verify the client's kernel socket UID from /proc/net/tcp and /proc/net/tcp6, failing
+        // CLOSED unless strict Snap AppArmor denies both tables with PermissionDenied.
         let Ok(local_addr) = stream.local_addr() else {
             return false;
         };
@@ -420,9 +464,8 @@ fn verify_same_uid_peer(stream: &tokio::net::TcpStream, peer_addr: SocketAddr) -
                 let server_hex = u32::from_ne_bytes([127, 0, 0, 1]);
                 let expected_client = format!("{:08X}:{:04X}", client_hex, peer_addr.port());
                 let expected_server = format!("{:08X}:{:04X}", server_hex, local_addr.port());
-                if let Some(sock_uid) =
-                    lookup_proc_tcp_uid("/proc/net/tcp", &expected_client, &expected_server)
-                {
+                let v4_res = lookup_proc_tcp_uid("/proc/net/tcp", &expected_client, &expected_server);
+                if let ProcTcpLookup::Uid(sock_uid) = v4_res {
                     return sock_uid == my_uid;
                 }
                 let expected_client6 =
@@ -431,12 +474,9 @@ fn verify_same_uid_peer(stream: &tokio::net::TcpStream, peer_addr: SocketAddr) -
                     std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
                     local_addr.port(),
                 );
-                if let Some(sock_uid) =
-                    lookup_proc_tcp_uid("/proc/net/tcp6", &expected_client6, &expected_server6)
-                {
-                    return sock_uid == my_uid;
-                }
-                false
+                let v6_res =
+                    lookup_proc_tcp_uid("/proc/net/tcp6", &expected_client6, &expected_server6);
+                decide_loopback_peer_from_proc(Some(v4_res), v6_res, my_uid, in_snap)
             }
             IpAddr::V6(v6) => {
                 let expected_client6 = format_proc_ipv6_endpoint(v6, peer_addr.port());
@@ -445,12 +485,9 @@ fn verify_same_uid_peer(stream: &tokio::net::TcpStream, peer_addr: SocketAddr) -
                     IpAddr::V4(sv4) => sv4.to_ipv6_mapped(),
                 };
                 let expected_server6 = format_proc_ipv6_endpoint(server_v6, local_addr.port());
-                if let Some(sock_uid) =
-                    lookup_proc_tcp_uid("/proc/net/tcp6", &expected_client6, &expected_server6)
-                {
-                    return sock_uid == my_uid;
-                }
-                false
+                let v6_res =
+                    lookup_proc_tcp_uid("/proc/net/tcp6", &expected_client6, &expected_server6);
+                decide_loopback_peer_from_proc(None, v6_res, my_uid, in_snap)
             }
         }
     }
@@ -3160,5 +3197,48 @@ mod tests {
             assert!(verify_same_uid_peer(&server_stream, peer_addr));
             assert!(is_tcp_established(&server_stream));
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_decide_loopback_peer_from_proc_snap_and_strict_cases() {
+        let my_uid = 1000;
+        let other_uid = 2000;
+        assert!(decide_loopback_peer_from_proc(
+            Some(ProcTcpLookup::Uid(my_uid)),
+            ProcTcpLookup::NotFound,
+            my_uid,
+            false
+        ));
+        assert!(!decide_loopback_peer_from_proc(
+            Some(ProcTcpLookup::Uid(other_uid)),
+            ProcTcpLookup::PermissionDenied,
+            my_uid,
+            true
+        ));
+        assert!(!decide_loopback_peer_from_proc(
+            Some(ProcTcpLookup::NotFound),
+            ProcTcpLookup::PermissionDenied,
+            my_uid,
+            true
+        ));
+        assert!(!decide_loopback_peer_from_proc(
+            Some(ProcTcpLookup::PermissionDenied),
+            ProcTcpLookup::PermissionDenied,
+            my_uid,
+            false
+        ));
+        assert!(decide_loopback_peer_from_proc(
+            Some(ProcTcpLookup::PermissionDenied),
+            ProcTcpLookup::PermissionDenied,
+            my_uid,
+            true
+        ));
+        assert!(decide_loopback_peer_from_proc(
+            None,
+            ProcTcpLookup::PermissionDenied,
+            my_uid,
+            true
+        ));
     }
 }
